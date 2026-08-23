@@ -1,0 +1,769 @@
+"""FusionHelixSketchGenerator add-in for creating 3D sketch helices in Fusion."""
+
+from __future__ import annotations
+
+import json
+import math
+import traceback
+
+import adsk.core
+import adsk.fusion
+
+
+CREATE_COMMAND_ID = "combot_FusionHelixSketchGenerator_createHelix"
+CREATE_COMMAND_NAME = "Create Helix"
+CREATE_COMMAND_DESCRIPTION = "Create a constant-diameter helix in the active sketch."
+EDIT_COMMAND_ID = "combot_FusionHelixSketchGenerator_editHelix"
+EDIT_COMMAND_NAME = "Edit Helix..."
+EDIT_COMMAND_DESCRIPTION = "Edit this generated helix."
+PANEL_ID = "SketchCreatePanel"
+
+# Keep the original attribute group so helices created by older versions remain editable.
+ATTRIBUTE_GROUP = "combot_myHelixGenerator"
+ATTRIBUTE_NAME = "helixData"
+METADATA_SCHEMA = 1
+
+POINTS_PER_TURN = 32
+MAX_FIT_POINTS = 5000
+GEOMETRY_TOLERANCE = 1.0e-9
+
+ANGLE_MODE_ID = "angleMode"
+ANGLE_END_ITEM = "Start and end angles"
+ANGLE_ROTATION_ITEM = "Start angle and rotation"
+START_ANGLE_ID = "startAngle"
+END_ANGLE_ID = "endAngle"
+ROTATION_ID = "rotation"
+
+HEIGHT_MODE_ID = "heightMode"
+HEIGHT_END_ITEM = "Start and end heights"
+HEIGHT_DISTANCE_ITEM = "Offset and axial distance"
+START_HEIGHT_ID = "startHeight"
+END_HEIGHT_ID = "endHeight"
+AXIAL_DISTANCE_ID = "axialDistance"
+
+AXIS_ID = "axis"
+DIAMETER_ID = "diameter"
+
+AXIS_DEPENDENT_INPUT_IDS = (
+    ANGLE_MODE_ID,
+    START_ANGLE_ID,
+    END_ANGLE_ID,
+    ROTATION_ID,
+    HEIGHT_MODE_ID,
+    START_HEIGHT_ID,
+    END_HEIGHT_ID,
+    AXIAL_DISTANCE_ID,
+    DIAMETER_ID,
+)
+
+# Fusion event handlers must remain referenced for as long as their events live.
+_handlers: list[object] = []
+_marking_menu_handler: object | None = None
+_pending_edit_token = ""
+
+
+def _ui() -> adsk.core.UserInterface | None:
+    app = adsk.core.Application.get()
+    return app.userInterface if app else None
+
+
+def _active_design() -> adsk.fusion.Design | None:
+    app = adsk.core.Application.get()
+    return adsk.fusion.Design.cast(app.activeProduct) if app else None
+
+
+def _active_sketch() -> adsk.fusion.Sketch | None:
+    design = _active_design()
+    if not design:
+        return None
+    return adsk.fusion.Sketch.cast(design.activeEditObject)
+
+
+def _find_by_token(token: str) -> list[adsk.core.Base]:
+    design = _active_design()
+    if not design or not token:
+        return []
+    return list(design.findEntityByToken(token))
+
+
+def _fixed_spline_by_token(token: str) -> adsk.fusion.SketchFixedSpline | None:
+    for entity in _find_by_token(token):
+        spline = adsk.fusion.SketchFixedSpline.cast(entity)
+        if spline:
+            return spline
+    return None
+
+
+def _axis_by_token(token: str) -> adsk.core.Base | None:
+    for entity in _find_by_token(token):
+        try:
+            _axis_line(entity)
+            return entity
+        except ValueError:
+            continue
+    return None
+
+
+def _metadata_attribute(
+    spline: adsk.fusion.SketchFixedSpline,
+) -> adsk.core.Attribute | None:
+    return spline.attributes.itemByName(ATTRIBUTE_GROUP, ATTRIBUTE_NAME)
+
+
+def _load_metadata(spline: adsk.fusion.SketchFixedSpline) -> dict[str, object] | None:
+    attribute = _metadata_attribute(spline)
+    if not attribute:
+        return None
+    try:
+        data = json.loads(attribute.value)
+        if not isinstance(data, dict) or data.get("schema") != METADATA_SCHEMA:
+            return None
+        return data
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_managed_helix(entity: adsk.core.Base) -> adsk.fusion.SketchFixedSpline | None:
+    spline = adsk.fusion.SketchFixedSpline.cast(entity)
+    return spline if spline and _load_metadata(spline) else None
+
+
+def _selected_item(drop_down: adsk.core.DropDownCommandInput) -> str:
+    selected = drop_down.selectedItem
+    return selected.name if selected else ""
+
+
+def _sync_mode_visibility(inputs: adsk.core.CommandInputs) -> None:
+    angle_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))
+    use_end_angle = _selected_item(angle_mode) == ANGLE_END_ITEM
+    inputs.itemById(END_ANGLE_ID).isVisible = use_end_angle
+    inputs.itemById(ROTATION_ID).isVisible = not use_end_angle
+
+    height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
+    use_end_height = _selected_item(height_mode) == HEIGHT_END_ITEM
+    inputs.itemById(END_HEIGHT_ID).isVisible = use_end_height
+    inputs.itemById(AXIAL_DISTANCE_ID).isVisible = not use_end_height
+
+
+def _sync_axis_dependent_inputs(inputs: adsk.core.CommandInputs) -> None:
+    axis_input = adsk.core.SelectionCommandInput.cast(inputs.itemById(AXIS_ID))
+    enabled = axis_input.selectionCount == 1
+    for input_id in AXIS_DEPENDENT_INPUT_IDS:
+        inputs.itemById(input_id).isEnabled = enabled
+
+
+def _axis_line(entity: adsk.core.Base) -> tuple[adsk.core.Point3D, adsk.core.Vector3D]:
+    """Return a stable origin and positive direction for a supported axis entity."""
+    construction_axis = adsk.fusion.ConstructionAxis.cast(entity)
+    if construction_axis:
+        geometry = construction_axis.geometry
+        return geometry.origin.copy(), geometry.direction.copy()
+
+    sketch_line = adsk.fusion.SketchLine.cast(entity)
+    if sketch_line:
+        geometry = sketch_line.worldGeometry
+        origin = geometry.startPoint.copy()
+        direction = geometry.startPoint.vectorTo(geometry.endPoint)
+        return origin, direction
+
+    edge = adsk.fusion.BRepEdge.cast(entity)
+    if edge:
+        geometry = edge.geometry
+        line = adsk.core.Line3D.cast(geometry)
+        if line:
+            origin = line.startPoint.copy()
+            direction = line.startPoint.vectorTo(line.endPoint)
+            return origin, direction
+
+    raise ValueError("Select a construction axis, straight sketch line, or straight model edge.")
+
+
+def _normalized_components(vector: adsk.core.Vector3D) -> tuple[float, float, float]:
+    length = math.sqrt(vector.x * vector.x + vector.y * vector.y + vector.z * vector.z)
+    if length <= GEOMETRY_TOLERANCE:
+        raise ValueError("The selected axis has no usable direction.")
+    return vector.x / length, vector.y / length, vector.z / length
+
+
+def _radial_basis(
+    sketch: adsk.fusion.Sketch,
+    axis: tuple[float, float, float],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Create u/v unit vectors perpendicular to axis; u defines angle zero."""
+    ax, ay, az = axis
+
+    # Prefer sketch +X so the angular convention is visible and repeatable.
+    candidates = (sketch.xDirection, sketch.yDirection)
+    u = None
+    for candidate in candidates:
+        dot = candidate.x * ax + candidate.y * ay + candidate.z * az
+        px = candidate.x - dot * ax
+        py = candidate.y - dot * ay
+        pz = candidate.z - dot * az
+        length = math.sqrt(px * px + py * py + pz * pz)
+        if length > GEOMETRY_TOLERANCE:
+            u = (px / length, py / length, pz / length)
+            break
+
+    if u is None:
+        # This is only a fallback for malformed sketch coordinate systems.
+        fallback = (1.0, 0.0, 0.0) if abs(ax) < 0.9 else (0.0, 1.0, 0.0)
+        dot = fallback[0] * ax + fallback[1] * ay + fallback[2] * az
+        px = fallback[0] - dot * ax
+        py = fallback[1] - dot * ay
+        pz = fallback[2] - dot * az
+        length = math.sqrt(px * px + py * py + pz * pz)
+        u = (px / length, py / length, pz / length)
+
+    ux, uy, uz = u
+    # axis cross u makes positive angles follow the right-hand rule about +axis.
+    v = (ay * uz - az * uy, az * ux - ax * uz, ax * uy - ay * ux)
+    return u, v
+
+
+def _helix_points(
+    sketch: adsk.fusion.Sketch,
+    axis_origin: adsk.core.Point3D,
+    axis_direction: adsk.core.Vector3D,
+    radius: float,
+    start_angle: float,
+    end_angle: float,
+    start_height: float,
+    end_height: float,
+) -> adsk.core.ObjectCollection:
+    axis = _normalized_components(axis_direction)
+    u, v = _radial_basis(sketch, axis)
+    angle_span = end_angle - start_angle
+    turns = abs(angle_span) / (2.0 * math.pi)
+    segment_count = max(3, int(math.ceil(turns * POINTS_PER_TURN)))
+    point_count = segment_count + 1
+    if point_count > MAX_FIT_POINTS:
+        raise ValueError(
+            f"This helix needs {point_count:,} fit points. Reduce the rotation to "
+            f"about {MAX_FIT_POINTS // POINTS_PER_TURN} turns or fewer."
+        )
+
+    ax, ay, az = axis
+    ux, uy, uz = u
+    vx, vy, vz = v
+    points = adsk.core.ObjectCollection.create()
+
+    for index in range(point_count):
+        fraction = index / segment_count
+        angle = start_angle + angle_span * fraction
+        height = start_height + (end_height - start_height) * fraction
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
+        model_point = adsk.core.Point3D.create(
+            axis_origin.x + ax * height + radius * (ux * cosine + vx * sine),
+            axis_origin.y + ay * height + radius * (uy * cosine + vy * sine),
+            axis_origin.z + az * height + radius * (uz * cosine + vz * sine),
+        )
+        points.add(sketch.modelToSketchSpace(model_point))
+
+    return points
+
+
+def _value(inputs: adsk.core.CommandInputs, input_id: str) -> float:
+    return adsk.core.ValueCommandInput.cast(inputs.itemById(input_id)).value
+
+
+def _expression(inputs: adsk.core.CommandInputs, input_id: str) -> str:
+    return adsk.core.ValueCommandInput.cast(inputs.itemById(input_id)).expression
+
+
+def _resolved_values(inputs: adsk.core.CommandInputs) -> tuple[float, float, float, float, float]:
+    start_angle = _value(inputs, START_ANGLE_ID)
+    angle_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))
+    if _selected_item(angle_mode) == ANGLE_END_ITEM:
+        end_angle = _value(inputs, END_ANGLE_ID)
+    else:
+        end_angle = start_angle + _value(inputs, ROTATION_ID)
+
+    start_height = _value(inputs, START_HEIGHT_ID)
+    height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
+    if _selected_item(height_mode) == HEIGHT_END_ITEM:
+        end_height = _value(inputs, END_HEIGHT_ID)
+    else:
+        end_height = start_height + _value(inputs, AXIAL_DISTANCE_ID)
+
+    diameter = _value(inputs, DIAMETER_ID)
+    return start_angle, end_angle, start_height, end_height, diameter
+
+
+def _axis_entity(inputs: adsk.core.CommandInputs) -> adsk.core.Base:
+    axis_input = adsk.core.SelectionCommandInput.cast(inputs.itemById(AXIS_ID))
+    if axis_input.selectionCount != 1:
+        raise ValueError("Select one axis.")
+    entity = axis_input.selection(0).entity
+    _axis_line(entity)
+    return entity
+
+
+def _metadata_from_inputs(inputs: adsk.core.CommandInputs) -> dict[str, object]:
+    axis = _axis_entity(inputs)
+    axis_token = getattr(axis, "entityToken", "")
+    if not axis_token:
+        raise ValueError("Fusion could not create a persistent reference to the selected axis.")
+
+    angle_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))
+    height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
+    value_ids = (
+        START_ANGLE_ID,
+        END_ANGLE_ID,
+        ROTATION_ID,
+        START_HEIGHT_ID,
+        END_HEIGHT_ID,
+        AXIAL_DISTANCE_ID,
+        DIAMETER_ID,
+    )
+    return {
+        "schema": METADATA_SCHEMA,
+        "axisToken": axis_token,
+        "angleMode": (
+            "end" if _selected_item(angle_mode) == ANGLE_END_ITEM else "rotation"
+        ),
+        "heightMode": (
+            "end" if _selected_item(height_mode) == HEIGHT_END_ITEM else "distance"
+        ),
+        "expressions": {input_id: _expression(inputs, input_id) for input_id in value_ids},
+        "values": {input_id: _value(inputs, input_id) for input_id in value_ids},
+    }
+
+
+def _helix_nurbs(
+    sketch: adsk.fusion.Sketch,
+    fit_points: adsk.core.ObjectCollection,
+) -> adsk.core.NurbsCurve3D:
+    """Interpolate the points, copy the resulting NURBS, then remove fit points."""
+    fitted = sketch.sketchCurves.sketchFittedSplines.add(fit_points)
+    if not fitted:
+        raise RuntimeError("Fusion could not interpolate the helix points.")
+    try:
+        nurbs = fitted.geometry.copy()
+        if not nurbs:
+            raise RuntimeError("Fusion could not extract the helix curve geometry.")
+        return nurbs
+    finally:
+        fitted.deleteMe()
+
+
+def _create_or_update_helix(
+    inputs: adsk.core.CommandInputs,
+    edit_token: str = "",
+) -> adsk.fusion.SketchFixedSpline:
+    """Create a new managed helix or update one in the command transaction."""
+    existing = _fixed_spline_by_token(edit_token) if edit_token else None
+    sketch = existing.parentSketch if existing else _active_sketch()
+    if not sketch:
+        raise RuntimeError("A sketch must be active to create a helix.")
+    if edit_token and not existing:
+        raise RuntimeError("The helix being edited is no longer available.")
+
+    axis = _axis_entity(inputs)
+    axis_origin, axis_direction = _axis_line(axis)
+    start_angle, end_angle, start_height, end_height, diameter = _resolved_values(inputs)
+    if diameter <= GEOMETRY_TOLERANCE:
+        raise ValueError("Diameter must be greater than zero.")
+    if (
+        abs(end_angle - start_angle) <= GEOMETRY_TOLERANCE
+        and abs(end_height - start_height) <= GEOMETRY_TOLERANCE
+    ):
+        raise ValueError("The helix start and end cannot be the same point.")
+
+    points = _helix_points(
+        sketch,
+        axis_origin,
+        axis_direction,
+        diameter / 2.0,
+        start_angle,
+        end_angle,
+        start_height,
+        end_height,
+    )
+    nurbs = _helix_nurbs(sketch, points)
+
+    if existing:
+        if not existing.replaceGeometry(nurbs):
+            raise RuntimeError("Fusion could not update the fixed helix geometry.")
+        spline = existing
+    else:
+        spline = sketch.sketchCurves.sketchFixedSplines.addByNurbsCurve(nurbs)
+        if not spline:
+            raise RuntimeError("Fusion did not create the fixed helix spline.")
+
+    metadata = _metadata_from_inputs(inputs)
+    encoded = json.dumps(metadata, separators=(",", ":"), sort_keys=True)
+    if not spline.attributes.add(ATTRIBUTE_GROUP, ATTRIBUTE_NAME, encoded):
+        raise RuntimeError("Fusion could not save the helix parameters.")
+    return spline
+
+
+def _initial_value(
+    metadata: dict[str, object] | None,
+    input_id: str,
+    unit_type: str,
+    default_expression: str,
+) -> adsk.core.ValueInput:
+    if metadata:
+        expressions = metadata.get("expressions", {})
+        expression = expressions.get(input_id) if isinstance(expressions, dict) else None
+        design = _active_design()
+        if (
+            isinstance(expression, str)
+            and design
+            and design.unitsManager.isValidExpression(expression, unit_type)
+        ):
+            return adsk.core.ValueInput.createByString(expression)
+
+        values = metadata.get("values", {})
+        value = values.get(input_id) if isinstance(values, dict) else None
+        if isinstance(value, (int, float)):
+            return adsk.core.ValueInput.createByReal(float(value))
+
+    return adsk.core.ValueInput.createByString(default_expression)
+
+
+def _configure_command(
+    command: adsk.core.Command,
+    metadata: dict[str, object] | None = None,
+    edit_token: str = "",
+) -> None:
+    design = _active_design()
+    if not design:
+        raise RuntimeError("No Fusion design is active.")
+    if not edit_token and not _active_sketch():
+        raise RuntimeError("Create Helix is available only while editing a sketch.")
+
+    length_units = design.unitsManager.defaultLengthUnits
+    command.isExecutedWhenPreEmpted = False
+    command.setDialogInitialSize(430, 520)
+    inputs = command.commandInputs
+
+    axis_input = inputs.addSelectionInput(
+        AXIS_ID,
+        "Axis",
+        "Select a construction axis, straight sketch line, or straight edge",
+    )
+    axis_input.addSelectionFilter("ConstructionLines")
+    axis_input.addSelectionFilter("SketchLines")
+    axis_input.addSelectionFilter("LinearEdges")
+    axis_input.setSelectionLimits(1, 1)
+    axis_input.tooltip = (
+        "Heights are measured from the axis origin in its positive direction. "
+        "For a finite line or edge, its start point is the origin."
+    )
+
+    angle_end_mode = bool(metadata and metadata.get("angleMode") == "end")
+    angle_mode = inputs.addDropDownCommandInput(
+        ANGLE_MODE_ID,
+        "Angle definition",
+        adsk.core.DropDownStyles.TextListDropDownStyle,
+    )
+    angle_mode.listItems.add(ANGLE_END_ITEM, angle_end_mode)
+    angle_mode.listItems.add(ANGLE_ROTATION_ITEM, not angle_end_mode)
+
+    start_angle = inputs.addValueInput(
+        START_ANGLE_ID,
+        "Start angle",
+        "deg",
+        _initial_value(metadata, START_ANGLE_ID, "deg", "0 deg"),
+    )
+    start_angle.tooltip = (
+        "Zero is the sketch +X direction projected perpendicular to the axis. "
+        "Positive angles follow the right-hand rule about the positive axis."
+    )
+    inputs.addValueInput(
+        END_ANGLE_ID,
+        "End angle",
+        "deg",
+        _initial_value(metadata, END_ANGLE_ID, "deg", "360 deg"),
+    )
+    inputs.addValueInput(
+        ROTATION_ID,
+        "Total rotation",
+        "deg",
+        _initial_value(metadata, ROTATION_ID, "deg", "360 deg"),
+    )
+
+    height_end_mode = bool(metadata and metadata.get("heightMode") == "end")
+    height_mode = inputs.addDropDownCommandInput(
+        HEIGHT_MODE_ID,
+        "Axial definition",
+        adsk.core.DropDownStyles.TextListDropDownStyle,
+    )
+    height_mode.listItems.add(HEIGHT_END_ITEM, height_end_mode)
+    height_mode.listItems.add(HEIGHT_DISTANCE_ITEM, not height_end_mode)
+
+    inputs.addValueInput(
+        START_HEIGHT_ID,
+        "Start height / offset",
+        length_units,
+        _initial_value(metadata, START_HEIGHT_ID, length_units, "0"),
+    )
+    inputs.addValueInput(
+        END_HEIGHT_ID,
+        "End height",
+        length_units,
+        _initial_value(metadata, END_HEIGHT_ID, length_units, "10 mm"),
+    )
+    inputs.addValueInput(
+        AXIAL_DISTANCE_ID,
+        "Total axial distance",
+        length_units,
+        _initial_value(metadata, AXIAL_DISTANCE_ID, length_units, "10 mm"),
+    )
+    inputs.addValueInput(
+        DIAMETER_ID,
+        "Diameter",
+        length_units,
+        _initial_value(metadata, DIAMETER_ID, length_units, "10 mm"),
+    )
+
+    _sync_mode_visibility(inputs)
+    _sync_axis_dependent_inputs(inputs)
+
+    input_changed = _InputChangedHandler()
+    command.inputChanged.add(input_changed)
+    _handlers.append(input_changed)
+
+    validate = _ValidateInputsHandler()
+    command.validateInputs.add(validate)
+    _handlers.append(validate)
+
+    preview = _ExecutePreviewHandler(edit_token)
+    command.executePreview.add(preview)
+    _handlers.append(preview)
+
+    execute = _ExecuteHandler(edit_token)
+    command.execute.add(execute)
+    _handlers.append(execute)
+
+    if metadata:
+        axis_token = metadata.get("axisToken", "")
+        activate = _ActivateAxisHandler(axis_token if isinstance(axis_token, str) else "")
+        command.activate.add(activate)
+        _handlers.append(activate)
+
+
+class _CreateCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args: adsk.core.CommandCreatedEventArgs) -> None:
+        try:
+            _configure_command(args.command)
+        except Exception:
+            ui = _ui()
+            if ui:
+                ui.messageBox(f"Failed to open Create Helix:\n{traceback.format_exc()}")
+
+
+class _EditCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args: adsk.core.CommandCreatedEventArgs) -> None:
+        global _pending_edit_token
+        try:
+            edit_token = _pending_edit_token
+            _pending_edit_token = ""
+            spline = _fixed_spline_by_token(edit_token)
+            if not spline:
+                raise RuntimeError("The selected helix is no longer available.")
+            metadata = _load_metadata(spline)
+            if not metadata:
+                raise RuntimeError("The selected curve does not contain editable helix data.")
+            _configure_command(args.command, metadata, edit_token)
+        except Exception:
+            ui = _ui()
+            if ui:
+                ui.messageBox(f"Failed to open Edit Helix:\n{traceback.format_exc()}")
+
+
+class _ActivateAxisHandler(adsk.core.CommandEventHandler):
+    def __init__(self, axis_token: str) -> None:
+        super().__init__()
+        self._axis_token = axis_token
+
+    def notify(self, args: adsk.core.CommandEventArgs) -> None:
+        axis_input = adsk.core.SelectionCommandInput.cast(
+            args.command.commandInputs.itemById(AXIS_ID)
+        )
+        if axis_input.selectionCount:
+            return
+        axis = _axis_by_token(self._axis_token)
+        if axis:
+            axis_input.addSelection(axis)
+        _sync_axis_dependent_inputs(args.command.commandInputs)
+
+
+class _InputChangedHandler(adsk.core.InputChangedEventHandler):
+    def notify(self, args: adsk.core.InputChangedEventArgs) -> None:
+        if args.input.id in (ANGLE_MODE_ID, HEIGHT_MODE_ID):
+            _sync_mode_visibility(args.inputs)
+        elif args.input.id == AXIS_ID:
+            _sync_axis_dependent_inputs(args.inputs)
+
+
+class _ValidateInputsHandler(adsk.core.ValidateInputsEventHandler):
+    def notify(self, args: adsk.core.ValidateInputsEventArgs) -> None:
+        try:
+            inputs = args.inputs
+            axis_input = adsk.core.SelectionCommandInput.cast(inputs.itemById(AXIS_ID))
+            if axis_input.selectionCount != 1:
+                args.areInputsValid = False
+                return
+
+            _axis_line(axis_input.selection(0).entity)
+            start_angle, end_angle, start_height, end_height, diameter = _resolved_values(inputs)
+            if diameter <= GEOMETRY_TOLERANCE:
+                args.areInputsValid = False
+                return
+            if (
+                abs(end_angle - start_angle) <= GEOMETRY_TOLERANCE
+                and abs(end_height - start_height) <= GEOMETRY_TOLERANCE
+            ):
+                args.areInputsValid = False
+                return
+            args.areInputsValid = True
+        except Exception:
+            args.areInputsValid = False
+
+
+class _ExecutePreviewHandler(adsk.core.CommandEventHandler):
+    def __init__(self, edit_token: str = "") -> None:
+        super().__init__()
+        self._edit_token = edit_token
+
+    def notify(self, args: adsk.core.CommandEventArgs) -> None:
+        try:
+            _create_or_update_helix(args.command.commandInputs, self._edit_token)
+            # The preview is the complete final geometry. Fusion can commit its
+            # transaction directly when OK is clicked instead of creating it twice.
+            args.isValidResult = True
+        except Exception:
+            # Invalid or incomplete inputs simply suppress the preview. Fusion
+            # automatically rolls back the preceding preview transaction.
+            args.isValidResult = False
+
+
+class _ExecuteHandler(adsk.core.CommandEventHandler):
+    def __init__(self, edit_token: str = "") -> None:
+        super().__init__()
+        self._edit_token = edit_token
+
+    def notify(self, args: adsk.core.CommandEventArgs) -> None:
+        try:
+            _create_or_update_helix(args.command.commandInputs, self._edit_token)
+
+        except Exception as exc:
+            args.executeFailed = True
+            args.executeFailedMessage = str(exc)
+
+
+class _MarkingMenuHandler(adsk.core.MarkingMenuEventHandler):
+    def notify(self, args: adsk.core.MarkingMenuEventArgs) -> None:
+        global _pending_edit_token
+        try:
+            _pending_edit_token = ""
+            selected = args.selectedEntities
+            if len(selected) != 1:
+                return
+            spline = _is_managed_helix(selected[0])
+            if not spline:
+                return
+
+            ui = _ui()
+            if not ui:
+                return
+            command_definition = ui.commandDefinitions.itemById(EDIT_COMMAND_ID)
+            if not command_definition:
+                return
+
+            _pending_edit_token = spline.entityToken
+            controls = args.linearMarkingMenu.controls
+            if not controls.itemById(EDIT_COMMAND_ID):
+                controls.addCommand(command_definition)
+        except Exception:
+            # A context-menu failure should never interrupt Fusion's own menu.
+            app = adsk.core.Application.get()
+            if app:
+                app.log(
+                    "FusionHelixSketchGenerator context menu failed:\n"
+                    f"{traceback.format_exc()}"
+                )
+
+
+def run(context: object) -> None:
+    global _marking_menu_handler
+    ui = _ui()
+    if not ui:
+        return
+
+    try:
+        create_definition = ui.commandDefinitions.itemById(CREATE_COMMAND_ID)
+        if not create_definition:
+            create_definition = ui.commandDefinitions.addButtonDefinition(
+                CREATE_COMMAND_ID,
+                CREATE_COMMAND_NAME,
+                CREATE_COMMAND_DESCRIPTION,
+            )
+
+        create_handler = _CreateCommandCreatedHandler()
+        create_definition.commandCreated.add(create_handler)
+        _handlers.append(create_handler)
+
+        edit_definition = ui.commandDefinitions.itemById(EDIT_COMMAND_ID)
+        if not edit_definition:
+            edit_definition = ui.commandDefinitions.addButtonDefinition(
+                EDIT_COMMAND_ID,
+                EDIT_COMMAND_NAME,
+                EDIT_COMMAND_DESCRIPTION,
+            )
+
+        edit_handler = _EditCommandCreatedHandler()
+        edit_definition.commandCreated.add(edit_handler)
+        _handlers.append(edit_handler)
+
+        panel = ui.allToolbarPanels.itemById(PANEL_ID)
+        if not panel:
+            raise RuntimeError(f"Fusion toolbar panel '{PANEL_ID}' was not found.")
+
+        control = panel.controls.itemById(CREATE_COMMAND_ID)
+        if not control:
+            control = panel.controls.addCommand(create_definition)
+        control.isPromoted = True
+
+        _marking_menu_handler = _MarkingMenuHandler()
+        ui.markingMenuDisplaying.add(_marking_menu_handler)
+        _handlers.append(_marking_menu_handler)
+
+    except Exception:
+        ui.messageBox(
+            f"Failed to start FusionHelixSketchGenerator:\n{traceback.format_exc()}"
+        )
+
+
+def stop(context: object) -> None:
+    global _marking_menu_handler, _pending_edit_token
+    ui = _ui()
+    if not ui:
+        return
+
+    try:
+        panel = ui.allToolbarPanels.itemById(PANEL_ID)
+        if panel:
+            control = panel.controls.itemById(CREATE_COMMAND_ID)
+            if control:
+                control.deleteMe()
+
+        if _marking_menu_handler:
+            ui.markingMenuDisplaying.remove(_marking_menu_handler)
+
+        for command_id in (CREATE_COMMAND_ID, EDIT_COMMAND_ID):
+            command_definition = ui.commandDefinitions.itemById(command_id)
+            if command_definition:
+                command_definition.deleteMe()
+    except Exception:
+        ui.messageBox(
+            f"Failed to stop FusionHelixSketchGenerator:\n{traceback.format_exc()}"
+        )
+    finally:
+        _marking_menu_handler = None
+        _pending_edit_token = ""
+        _handlers.clear()
