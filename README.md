@@ -28,3 +28,4 @@ After an axis is selected and the numeric inputs are valid, the helix is preview
 The committed curve is a `SketchFixedSpline`. It cannot be dragged, reshaped through fit points, or changed by sketch dimensions. To change it, right-click the generated curve and choose **Edit Helix...**. The original input modes, expressions, and axis are restored in the dialog. If the referenced axis was deleted, select a replacement axis before continuing.
 
 Editing has the same live preview behavior as creation. **Cancel** restores the original curve and parameter data; **OK** commits the displayed result. The curve keeps its Fusion entity identity during an edit.
+
