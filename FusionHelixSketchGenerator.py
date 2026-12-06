@@ -37,9 +37,14 @@ ROTATION_ID = "rotation"
 HEIGHT_MODE_ID = "heightMode"
 HEIGHT_END_ITEM = "Start and end heights"
 HEIGHT_DISTANCE_ITEM = "Offset and axial distance"
+HEIGHT_POWER_ITEM = "Offset, axial distance and power"
 START_HEIGHT_ID = "startHeight"
 END_HEIGHT_ID = "endHeight"
 AXIAL_DISTANCE_ID = "axialDistance"
+HEIGHT_EXPONENT_ID = "heightExponent"
+POWER_ORIGIN_ID = "powerOriginAngle"
+POWER_ROTATION_ID = "powerTotalRotation"
+POWER_END_ID = "powerEndAngle"
 
 AXIS_ID = "axis"
 DIAMETER_ID = "diameter"
@@ -53,6 +58,10 @@ AXIS_DEPENDENT_INPUT_IDS = (
     START_HEIGHT_ID,
     END_HEIGHT_ID,
     AXIAL_DISTANCE_ID,
+    HEIGHT_EXPONENT_ID,
+    POWER_ORIGIN_ID,
+    POWER_ROTATION_ID,
+    POWER_END_ID,
     DIAMETER_ID,
 )
 
@@ -60,6 +69,7 @@ AXIS_DEPENDENT_INPUT_IDS = (
 _handlers: list[object] = []
 _marking_menu_handler: object | None = None
 _pending_edit_token = ""
+_refreshing = False
 
 
 def _ui() -> adsk.core.UserInterface | None:
@@ -141,8 +151,13 @@ def _sync_mode_visibility(inputs: adsk.core.CommandInputs) -> None:
 
     height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
     use_end_height = _selected_item(height_mode) == HEIGHT_END_ITEM
+    use_power = _selected_item(height_mode) == HEIGHT_POWER_ITEM
     inputs.itemById(END_HEIGHT_ID).isVisible = use_end_height
     inputs.itemById(AXIAL_DISTANCE_ID).isVisible = not use_end_height
+    inputs.itemById(HEIGHT_EXPONENT_ID).isVisible = use_power
+    inputs.itemById(POWER_ORIGIN_ID).isVisible = use_power
+    inputs.itemById(POWER_END_ID).isVisible = use_power and use_end_angle
+    inputs.itemById(POWER_ROTATION_ID).isVisible = use_power and not use_end_angle
 
 
 def _sync_axis_dependent_inputs(inputs: adsk.core.CommandInputs) -> None:
@@ -230,6 +245,9 @@ def _helix_points(
     end_angle: float,
     start_height: float,
     end_height: float,
+    exponent: float = 1.0,
+    power_origin: float | None = None,
+    power_rotation: float | None = None,
 ) -> adsk.core.ObjectCollection:
     axis = _normalized_components(axis_direction)
     u, v = _radial_basis(sketch, axis)
@@ -251,7 +269,10 @@ def _helix_points(
     for index in range(point_count):
         fraction = index / segment_count
         angle = start_angle + angle_span * fraction
-        height = start_height + (end_height - start_height) * fraction
+        progress = fraction if power_origin is None else (angle - power_origin) / power_rotation
+        if progress < 0 and not exponent.is_integer():
+            raise ValueError("Angles before the quadratic origin require an integer exponent.")
+        height = start_height + (end_height - start_height) * progress ** exponent
         cosine = math.cos(angle)
         sine = math.sin(angle)
         model_point = adsk.core.Point3D.create(
@@ -272,7 +293,7 @@ def _expression(inputs: adsk.core.CommandInputs, input_id: str) -> str:
     return adsk.core.ValueCommandInput.cast(inputs.itemById(input_id)).expression
 
 
-def _resolved_values(inputs: adsk.core.CommandInputs) -> tuple[float, float, float, float, float]:
+def _resolved_values(inputs: adsk.core.CommandInputs) -> tuple[float, float, float, float, float, float, float | None, float | None]:
     start_angle = _value(inputs, START_ANGLE_ID)
     angle_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))
     if _selected_item(angle_mode) == ANGLE_END_ITEM:
@@ -288,7 +309,13 @@ def _resolved_values(inputs: adsk.core.CommandInputs) -> tuple[float, float, flo
         end_height = start_height + _value(inputs, AXIAL_DISTANCE_ID)
 
     diameter = _value(inputs, DIAMETER_ID)
-    return start_angle, end_angle, start_height, end_height, diameter
+    exponent = _value(inputs, HEIGHT_EXPONENT_ID) if _selected_item(height_mode) == HEIGHT_POWER_ITEM else 1.0
+    power_origin = _value(inputs, POWER_ORIGIN_ID) if _selected_item(height_mode) == HEIGHT_POWER_ITEM else None
+    power_rotation = (
+        (_value(inputs, POWER_END_ID) - power_origin)
+        if _selected_item(angle_mode) == ANGLE_END_ITEM else _value(inputs, POWER_ROTATION_ID)
+    ) if power_origin is not None else None
+    return start_angle, end_angle, start_height, end_height, diameter, exponent, power_origin, power_rotation
 
 
 def _axis_entity(inputs: adsk.core.CommandInputs) -> adsk.core.Base:
@@ -315,6 +342,10 @@ def _metadata_from_inputs(inputs: adsk.core.CommandInputs) -> dict[str, object]:
         START_HEIGHT_ID,
         END_HEIGHT_ID,
         AXIAL_DISTANCE_ID,
+        HEIGHT_EXPONENT_ID,
+        POWER_ORIGIN_ID,
+        POWER_ROTATION_ID,
+        POWER_END_ID,
         DIAMETER_ID,
     )
     return {
@@ -324,7 +355,8 @@ def _metadata_from_inputs(inputs: adsk.core.CommandInputs) -> dict[str, object]:
             "end" if _selected_item(angle_mode) == ANGLE_END_ITEM else "rotation"
         ),
         "heightMode": (
-            "end" if _selected_item(height_mode) == HEIGHT_END_ITEM else "distance"
+            "end" if _selected_item(height_mode) == HEIGHT_END_ITEM else
+            "power" if _selected_item(height_mode) == HEIGHT_POWER_ITEM else "distance"
         ),
         "expressions": {input_id: _expression(inputs, input_id) for input_id in value_ids},
         "values": {input_id: _value(inputs, input_id) for input_id in value_ids},
@@ -362,9 +394,16 @@ def _create_or_update_helix(
 
     axis = _axis_entity(inputs)
     axis_origin, axis_direction = _axis_line(axis)
-    start_angle, end_angle, start_height, end_height, diameter = _resolved_values(inputs)
+    start_angle, end_angle, start_height, end_height, diameter, exponent, power_origin, power_rotation = _resolved_values(inputs)
     if diameter <= GEOMETRY_TOLERANCE:
         raise ValueError("Diameter must be greater than zero.")
+    if not math.isfinite(exponent) or exponent <= 0:
+        raise ValueError("Height exponent must be greater than zero.")
+    if power_origin is not None and (
+        not math.isfinite(power_origin) or not math.isfinite(power_rotation)
+        or abs(power_rotation) <= GEOMETRY_TOLERANCE
+    ):
+        raise ValueError("Quadratic total rotation must be nonzero.")
     if (
         abs(end_angle - start_angle) <= GEOMETRY_TOLERANCE
         and abs(end_height - start_height) <= GEOMETRY_TOLERANCE
@@ -380,6 +419,9 @@ def _create_or_update_helix(
         end_angle,
         start_height,
         end_height,
+        exponent,
+        power_origin,
+        power_rotation,
     )
     nurbs = _helix_nurbs(sketch, points)
 
@@ -397,6 +439,72 @@ def _create_or_update_helix(
     if not spline.attributes.add(ATTRIBUTE_GROUP, ATTRIBUTE_NAME, encoded):
         raise RuntimeError("Fusion could not save the helix parameters.")
     return spline
+
+
+def _refresh_helix(spline: adsk.fusion.SketchFixedSpline, metadata: dict[str, object], design: adsk.fusion.Design) -> None:
+    expressions = metadata.get("expressions", {})
+    old_values = metadata.get("values", {})
+    if not isinstance(expressions, dict) or not isinstance(old_values, dict):
+        return
+    angle_mode = metadata.get("angleMode")
+    height_mode = metadata.get("heightMode")
+    active_ids = [START_ANGLE_ID, END_ANGLE_ID if angle_mode == "end" else ROTATION_ID,
+                  START_HEIGHT_ID, END_HEIGHT_ID if height_mode == "end" else AXIAL_DISTANCE_ID,
+                  DIAMETER_ID]
+    if height_mode == "power":
+        active_ids.append(HEIGHT_EXPONENT_ID)
+        if POWER_ORIGIN_ID in expressions:
+            if angle_mode == "end" and POWER_END_ID in expressions:
+                active_ids.extend((POWER_ORIGIN_ID, POWER_END_ID))
+            elif POWER_ROTATION_ID in expressions:
+                active_ids.extend((POWER_ORIGIN_ID, POWER_ROTATION_ID))
+    units = design.unitsManager
+    values = dict(old_values)
+    for input_id in active_ids:
+        expression = expressions.get(input_id)
+        unit = "deg" if input_id in (START_ANGLE_ID, END_ANGLE_ID, ROTATION_ID, POWER_ORIGIN_ID, POWER_ROTATION_ID, POWER_END_ID) else "" if input_id == HEIGHT_EXPONENT_ID else units.defaultLengthUnits
+        if not isinstance(expression, str) or not units.isValidExpression(expression, unit):
+            return
+        values[input_id] = units.evaluateExpression(expression, unit)
+    if all(isinstance(old_values.get(input_id), (int, float)) and
+           math.isclose(values[input_id], old_values[input_id], rel_tol=1e-10, abs_tol=1e-10)
+           for input_id in active_ids):
+        return
+    start_angle = values[START_ANGLE_ID]
+    end_angle = values[END_ANGLE_ID] if angle_mode == "end" else start_angle + values[ROTATION_ID]
+    start_height = values[START_HEIGHT_ID]
+    end_height = values[END_HEIGHT_ID] if height_mode == "end" else start_height + values[AXIAL_DISTANCE_ID]
+    diameter = values[DIAMETER_ID]
+    exponent = values[HEIGHT_EXPONENT_ID] if height_mode == "power" else 1.0
+    power_origin = values.get(POWER_ORIGIN_ID) if POWER_ORIGIN_ID in active_ids else None
+    power_rotation = (
+        values[POWER_END_ID] - power_origin if POWER_END_ID in active_ids
+        else values.get(POWER_ROTATION_ID) if POWER_ROTATION_ID in active_ids else None
+    )
+    if not all(math.isfinite(value) for value in (start_angle, end_angle, start_height, end_height, diameter, exponent)):
+        return
+    if diameter <= GEOMETRY_TOLERANCE or exponent <= 0:
+        return
+    if power_origin is not None and (
+        not math.isfinite(power_origin) or not math.isfinite(power_rotation)
+        or abs(power_rotation) <= GEOMETRY_TOLERANCE
+    ):
+        return
+    if abs(end_angle - start_angle) <= GEOMETRY_TOLERANCE and abs(end_height - start_height) <= GEOMETRY_TOLERANCE:
+        return
+    axis_token = metadata.get("axisToken")
+    axis = _axis_by_token(axis_token) if isinstance(axis_token, str) else None
+    if not axis:
+        return
+    origin, direction = _axis_line(axis)
+    points = _helix_points(spline.parentSketch, origin, direction, diameter / 2,
+                           start_angle, end_angle, start_height, end_height, exponent,
+                           power_origin, power_rotation)
+    nurbs = _helix_nurbs(spline.parentSketch, points)
+    if not spline.replaceGeometry(nurbs):
+        raise RuntimeError("Fusion could not refresh the fixed helix geometry.")
+    metadata["values"] = values
+    spline.attributes.add(ATTRIBUTE_GROUP, ATTRIBUTE_NAME, json.dumps(metadata, separators=(",", ":"), sort_keys=True))
 
 
 def _initial_value(
@@ -422,6 +530,65 @@ def _initial_value(
             return adsk.core.ValueInput.createByReal(float(value))
 
     return adsk.core.ValueInput.createByString(default_expression)
+
+
+def _power_angle_value(metadata: dict[str, object] | None, end: bool) -> adsk.core.ValueInput:
+    """Map local and rotation-based power curves to origin/end inputs."""
+    if not metadata:
+        return adsk.core.ValueInput.createByString("360 deg" if end else "0 deg")
+    expressions = metadata.get("expressions", {})
+    values = metadata.get("values", {})
+    if not isinstance(expressions, dict):
+        expressions = {}
+    if not isinstance(values, dict):
+        values = {}
+    if not end:
+        if POWER_ORIGIN_ID in expressions:
+            return _initial_value(metadata, POWER_ORIGIN_ID, "deg", "0 deg")
+        return _initial_value(metadata, START_ANGLE_ID, "deg", "0 deg")
+    if POWER_END_ID in expressions:
+        return _initial_value(metadata, POWER_END_ID, "deg", "360 deg")
+    if POWER_ROTATION_ID not in expressions and metadata.get("angleMode") == "end":
+        return _initial_value(metadata, END_ANGLE_ID, "deg", "360 deg")
+    origin_id = POWER_ORIGIN_ID if POWER_ORIGIN_ID in expressions else START_ANGLE_ID
+    rotation_id = POWER_ROTATION_ID if POWER_ROTATION_ID in expressions else ROTATION_ID
+    origin = expressions.get(origin_id)
+    rotation = expressions.get(rotation_id)
+    design = _active_design()
+    if isinstance(origin, str) and isinstance(rotation, str) and design:
+        expression = f"({origin}) + ({rotation})"
+        if design.unitsManager.isValidExpression(expression, "deg"):
+            return adsk.core.ValueInput.createByString(expression)
+    return adsk.core.ValueInput.createByReal(
+        float(values.get(origin_id, 0)) + float(values.get(rotation_id, 2 * math.pi))
+    )
+
+
+def _power_rotation_value(metadata: dict[str, object] | None) -> adsk.core.ValueInput:
+    if not metadata:
+        return adsk.core.ValueInput.createByString("360 deg")
+    expressions = metadata.get("expressions", {})
+    values = metadata.get("values", {})
+    if not isinstance(expressions, dict):
+        expressions = {}
+    if not isinstance(values, dict):
+        values = {}
+    if POWER_ROTATION_ID in expressions:
+        return _initial_value(metadata, POWER_ROTATION_ID, "deg", "360 deg")
+    if metadata.get("angleMode") != "end" and POWER_END_ID not in expressions:
+        return _initial_value(metadata, ROTATION_ID, "deg", "360 deg")
+    origin_id = POWER_ORIGIN_ID if POWER_ORIGIN_ID in expressions else START_ANGLE_ID
+    end_id = POWER_END_ID if POWER_END_ID in expressions else END_ANGLE_ID
+    origin = expressions.get(origin_id)
+    end = expressions.get(end_id)
+    design = _active_design()
+    if isinstance(origin, str) and isinstance(end, str) and design:
+        expression = f"({end}) - ({origin})"
+        if design.unitsManager.isValidExpression(expression, "deg"):
+            return adsk.core.ValueInput.createByString(expression)
+    return adsk.core.ValueInput.createByReal(
+        float(values.get(end_id, 2 * math.pi)) - float(values.get(origin_id, 0))
+    )
 
 
 def _configure_command(
@@ -493,11 +660,12 @@ def _configure_command(
         adsk.core.DropDownStyles.TextListDropDownStyle,
     )
     height_mode.listItems.add(HEIGHT_END_ITEM, height_end_mode)
-    height_mode.listItems.add(HEIGHT_DISTANCE_ITEM, not height_end_mode)
+    height_mode.listItems.add(HEIGHT_DISTANCE_ITEM, not height_end_mode and not (metadata and metadata.get("heightMode") == "power"))
+    height_mode.listItems.add(HEIGHT_POWER_ITEM, bool(metadata and metadata.get("heightMode") == "power"))
 
     inputs.addValueInput(
         START_HEIGHT_ID,
-        "Start height / offset",
+        "Base height / offset",
         length_units,
         _initial_value(metadata, START_HEIGHT_ID, length_units, "0"),
     )
@@ -512,6 +680,42 @@ def _configure_command(
         "Total axial distance",
         length_units,
         _initial_value(metadata, AXIAL_DISTANCE_ID, length_units, "10 mm"),
+    )
+    inputs.addValueInput(
+        HEIGHT_EXPONENT_ID,
+        "Height exponent",
+        "",
+        _initial_value(metadata, HEIGHT_EXPONENT_ID, "", "2"),
+    )
+    inputs.addValueInput(
+        POWER_ORIGIN_ID,
+        "Quadratic origin angle",
+        "deg",
+        _power_angle_value(metadata, False),
+    )
+    inputs.addValueInput(
+        POWER_END_ID,
+        "Quadratic end angle",
+        "deg",
+        _power_angle_value(metadata, True),
+    )
+    inputs.addValueInput(
+        POWER_ROTATION_ID,
+        "Quadratic total rotation",
+        "deg",
+        _power_rotation_value(metadata),
+    )
+    inputs.itemById(POWER_ORIGIN_ID).tooltip = (
+        "Angle where the shared quadratic is at its base height. "
+        "Use the same origin in adjoining helix sections."
+    )
+    inputs.itemById(POWER_END_ID).tooltip = (
+        "Angle where the entire quadratic reaches its total axial distance. "
+        "Use the same end angle in adjoining helix sections."
+    )
+    inputs.itemById(POWER_ROTATION_ID).tooltip = (
+        "Total angular span of the entire quadratic. "
+        "Use the same rotation in adjoining helix sections."
     )
     inputs.addValueInput(
         DIAMETER_ID,
@@ -610,8 +814,20 @@ class _ValidateInputsHandler(adsk.core.ValidateInputsEventHandler):
                 return
 
             _axis_line(axis_input.selection(0).entity)
-            start_angle, end_angle, start_height, end_height, diameter = _resolved_values(inputs)
-            if diameter <= GEOMETRY_TOLERANCE:
+            start_angle, end_angle, start_height, end_height, diameter, exponent, power_origin, power_rotation = _resolved_values(inputs)
+            if diameter <= GEOMETRY_TOLERANCE or not math.isfinite(exponent) or exponent <= 0:
+                args.areInputsValid = False
+                return
+            if power_origin is not None and (
+                not math.isfinite(power_origin) or not math.isfinite(power_rotation)
+                or abs(power_rotation) <= GEOMETRY_TOLERANCE
+            ):
+                args.areInputsValid = False
+                return
+            if power_origin is not None and not exponent.is_integer() and min(
+                (start_angle - power_origin) / power_rotation,
+                (end_angle - power_origin) / power_rotation,
+            ) < 0:
                 args.areInputsValid = False
                 return
             if (
@@ -689,6 +905,32 @@ class _MarkingMenuHandler(adsk.core.MarkingMenuEventHandler):
                 )
 
 
+class _CommandTerminatedHandler(adsk.core.ApplicationCommandEventHandler):
+    def notify(self, args: adsk.core.ApplicationCommandEventArgs) -> None:
+        global _refreshing
+        if _refreshing or args.commandId in (CREATE_COMMAND_ID, EDIT_COMMAND_ID):
+            return
+        design = _active_design()
+        if not design:
+            return
+        _refreshing = True
+        try:
+            for attribute in design.findAttributes(ATTRIBUTE_GROUP, ATTRIBUTE_NAME):
+                spline = adsk.fusion.SketchFixedSpline.cast(attribute.parent)
+                if not spline:
+                    continue
+                metadata = _load_metadata(spline)
+                if metadata:
+                    try:
+                        _refresh_helix(spline, metadata, design)
+                    except Exception:
+                        adsk.core.Application.get().log(
+                            "FusionHelixSketchGenerator refresh failed:\n" + traceback.format_exc()
+                        )
+        finally:
+            _refreshing = False
+
+
 def run(context: object) -> None:
     global _marking_menu_handler
     ui = _ui()
@@ -733,6 +975,10 @@ def run(context: object) -> None:
         ui.markingMenuDisplaying.add(_marking_menu_handler)
         _handlers.append(_marking_menu_handler)
 
+        refresh_handler = _CommandTerminatedHandler()
+        ui.commandTerminated.add(refresh_handler)
+        _handlers.append(refresh_handler)
+
     except Exception:
         ui.messageBox(
             f"Failed to start FusionHelixSketchGenerator:\n{traceback.format_exc()}"
@@ -754,6 +1000,10 @@ def stop(context: object) -> None:
 
         if _marking_menu_handler:
             ui.markingMenuDisplaying.remove(_marking_menu_handler)
+
+        for handler in _handlers:
+            if isinstance(handler, _CommandTerminatedHandler):
+                ui.commandTerminated.remove(handler)
 
         for command_id in (CREATE_COMMAND_ID, EDIT_COMMAND_ID):
             command_definition = ui.commandDefinitions.itemById(command_id)
