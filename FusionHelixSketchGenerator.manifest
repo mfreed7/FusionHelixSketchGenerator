@@ -4,9 +4,9 @@
   "id": "f4deee5a-9bc2-4e3c-b5df-10cf8fb449c1",
   "author": "@mfreed7",
   "description": {
-    "": "FusionHelixSketchGenerator creates and edits constant-diameter helices as locked 3D sketch splines."
+    "": "FusionHelixSketchGenerator creates and edits helices as locked 3D sketch splines."
   },
-  "version": "2.0.5",
+  "version": "2.0.6",
   "runOnStartup": false,
   "supportedOS": "windows|mac",
   "editEnabled": true

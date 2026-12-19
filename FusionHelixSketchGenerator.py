@@ -30,6 +30,10 @@ GEOMETRY_TOLERANCE = 1.0e-9
 ANGLE_MODE_ID = "angleMode"
 ANGLE_END_ITEM = "Start and end angles"
 ANGLE_ROTATION_ITEM = "Start angle and rotation"
+ANGLE_POINTS_ITEM = "Start and End Point"
+START_POINT_ID = "startPoint"
+END_POINT_ID = "endPoint"
+POINT_ERROR_ID = "pointError"
 START_ANGLE_ID = "startAngle"
 END_ANGLE_ID = "endAngle"
 ROTATION_ID = "rotation"
@@ -146,8 +150,13 @@ def _selected_item(drop_down: adsk.core.DropDownCommandInput) -> str:
 def _sync_mode_visibility(inputs: adsk.core.CommandInputs) -> None:
     angle_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))
     use_end_angle = _selected_item(angle_mode) == ANGLE_END_ITEM
+    use_points = _selected_item(angle_mode) == ANGLE_POINTS_ITEM
+    inputs.itemById(START_ANGLE_ID).isVisible = not use_points
+    inputs.itemById(START_POINT_ID).isVisible = use_points
+    inputs.itemById(END_POINT_ID).isVisible = use_points
+    inputs.itemById(POINT_ERROR_ID).isVisible = use_points
     inputs.itemById(END_ANGLE_ID).isVisible = use_end_angle
-    inputs.itemById(ROTATION_ID).isVisible = not use_end_angle
+    inputs.itemById(ROTATION_ID).isVisible = not use_end_angle and not use_points
 
     height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
     use_end_height = _selected_item(height_mode) == HEIGHT_END_ITEM
@@ -163,8 +172,11 @@ def _sync_mode_visibility(inputs: adsk.core.CommandInputs) -> None:
 def _sync_axis_dependent_inputs(inputs: adsk.core.CommandInputs) -> None:
     axis_input = adsk.core.SelectionCommandInput.cast(inputs.itemById(AXIS_ID))
     enabled = axis_input.selectionCount == 1
+    use_points = _selected_item(adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))) == ANGLE_POINTS_ITEM
     for input_id in AXIS_DEPENDENT_INPUT_IDS:
-        inputs.itemById(input_id).isEnabled = enabled
+        inputs.itemById(input_id).isEnabled = enabled and (not use_points or input_id == ANGLE_MODE_ID)
+    for input_id in (START_POINT_ID, END_POINT_ID):
+        inputs.itemById(input_id).isEnabled = enabled and use_points
 
 
 def _axis_line(entity: adsk.core.Base) -> tuple[adsk.core.Point3D, adsk.core.Vector3D]:
@@ -236,6 +248,81 @@ def _radial_basis(
     return u, v
 
 
+def _point_geometry(entity: adsk.core.Base) -> adsk.core.Point3D:
+    sketch_point = adsk.fusion.SketchPoint.cast(entity)
+    if sketch_point:
+        return sketch_point.worldGeometry
+    vertex = adsk.fusion.BRepVertex.cast(entity)
+    if vertex:
+        return vertex.geometry
+    construction_point = adsk.fusion.ConstructionPoint.cast(entity)
+    if construction_point:
+        return construction_point.geometry
+    raise ValueError("Select a sketch point, model vertex, or construction point.")
+
+
+def _point_entity(inputs: adsk.core.CommandInputs, input_id: str) -> adsk.core.Base:
+    selection = adsk.core.SelectionCommandInput.cast(inputs.itemById(input_id))
+    if selection.selectionCount != 1:
+        raise ValueError("Select both a start point and an end point.")
+    entity = selection.selection(0).entity
+    _point_geometry(entity)
+    return entity
+
+
+def _point_values(sketch, axis_entity, start_entity, end_entity):
+    origin, direction = _axis_line(axis_entity)
+    axis = _normalized_components(direction)
+    u, v = _radial_basis(sketch, axis)
+    coordinates = []
+    for entity in (start_entity, end_entity):
+        point = _point_geometry(entity)
+        delta = (point.x - origin.x, point.y - origin.y, point.z - origin.z)
+        height = sum(a * b for a, b in zip(delta, axis))
+        x = sum(a * b for a, b in zip(delta, u))
+        y = sum(a * b for a, b in zip(delta, v))
+        coordinates.append((height, math.hypot(x, y), math.atan2(y, x)))
+    (start_height, start_radius, start_angle), (end_height, end_radius, end_angle) = coordinates
+    if min(start_radius, end_radius) <= GEOMETRY_TOLERANCE:
+        raise ValueError("Both points must be away from the axis.")
+    sweep = (end_angle - start_angle) % (2 * math.pi)
+    if sweep == 0:
+        sweep = 2 * math.pi
+    if (abs(end_height - start_height) <= GEOMETRY_TOLERANCE
+            and abs(end_radius - start_radius) <= GEOMETRY_TOLERANCE
+            and abs(sweep - 2 * math.pi) <= GEOMETRY_TOLERANCE):
+        raise ValueError("The helix start and end cannot be the same point.")
+    return (start_angle, start_angle + sweep, start_height, end_height,
+            2 * start_radius, 1.0, None, None)
+
+
+def _point_radius(axis_entity, point_entity):
+    origin, direction = _axis_line(axis_entity)
+    axis = _normalized_components(direction)
+    point = _point_geometry(point_entity)
+    delta = (point.x - origin.x, point.y - origin.y, point.z - origin.z)
+    height = sum(a * b for a, b in zip(delta, axis))
+    return math.sqrt(sum((d - height * a) ** 2 for d, a in zip(delta, axis)))
+
+
+def _point_signature(axis_entity, start_entity, end_entity):
+    origin, direction = _axis_line(axis_entity)
+    start = _point_geometry(start_entity)
+    end = _point_geometry(end_entity)
+    return [origin.x, origin.y, origin.z, direction.x, direction.y, direction.z,
+            start.x, start.y, start.z, end.x, end.y, end.z]
+
+
+def _point_by_token(token):
+    for entity in _find_by_token(token):
+        try:
+            _point_geometry(entity)
+            return entity
+        except ValueError:
+            continue
+    return None
+
+
 def _helix_points(
     sketch: adsk.fusion.Sketch,
     axis_origin: adsk.core.Point3D,
@@ -248,6 +335,7 @@ def _helix_points(
     exponent: float = 1.0,
     power_origin: float | None = None,
     power_rotation: float | None = None,
+    end_radius: float | None = None,
 ) -> adsk.core.ObjectCollection:
     axis = _normalized_components(axis_direction)
     u, v = _radial_basis(sketch, axis)
@@ -273,12 +361,13 @@ def _helix_points(
         if progress < 0 and not exponent.is_integer():
             raise ValueError("Angles before the quadratic origin require an integer exponent.")
         height = start_height + (end_height - start_height) * progress ** exponent
+        current_radius = radius if end_radius is None else radius + (end_radius - radius) * fraction
         cosine = math.cos(angle)
         sine = math.sin(angle)
         model_point = adsk.core.Point3D.create(
-            axis_origin.x + ax * height + radius * (ux * cosine + vx * sine),
-            axis_origin.y + ay * height + radius * (uy * cosine + vy * sine),
-            axis_origin.z + az * height + radius * (uz * cosine + vz * sine),
+            axis_origin.x + ax * height + current_radius * (ux * cosine + vx * sine),
+            axis_origin.y + ay * height + current_radius * (uy * cosine + vy * sine),
+            axis_origin.z + az * height + current_radius * (uz * cosine + vz * sine),
         )
         points.add(sketch.modelToSketchSpace(model_point))
 
@@ -293,9 +382,14 @@ def _expression(inputs: adsk.core.CommandInputs, input_id: str) -> str:
     return adsk.core.ValueCommandInput.cast(inputs.itemById(input_id)).expression
 
 
-def _resolved_values(inputs: adsk.core.CommandInputs) -> tuple[float, float, float, float, float, float, float | None, float | None]:
-    start_angle = _value(inputs, START_ANGLE_ID)
+def _resolved_values(inputs: adsk.core.CommandInputs, sketch=None) -> tuple[float, float, float, float, float, float, float | None, float | None]:
     angle_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))
+    if _selected_item(angle_mode) == ANGLE_POINTS_ITEM:
+        sketch = sketch or _active_sketch()
+        if not sketch:
+            raise ValueError("An active sketch is required.")
+        return _point_values(sketch, _axis_entity(inputs), _point_entity(inputs, START_POINT_ID), _point_entity(inputs, END_POINT_ID))
+    start_angle = _value(inputs, START_ANGLE_ID)
     if _selected_item(angle_mode) == ANGLE_END_ITEM:
         end_angle = _value(inputs, END_ANGLE_ID)
     else:
@@ -348,11 +442,12 @@ def _metadata_from_inputs(inputs: adsk.core.CommandInputs) -> dict[str, object]:
         POWER_END_ID,
         DIAMETER_ID,
     )
-    return {
+    data = {
         "schema": METADATA_SCHEMA,
         "axisToken": axis_token,
         "angleMode": (
-            "end" if _selected_item(angle_mode) == ANGLE_END_ITEM else "rotation"
+            "end" if _selected_item(angle_mode) == ANGLE_END_ITEM else
+            "points" if _selected_item(angle_mode) == ANGLE_POINTS_ITEM else "rotation"
         ),
         "heightMode": (
             "end" if _selected_item(height_mode) == HEIGHT_END_ITEM else
@@ -361,6 +456,16 @@ def _metadata_from_inputs(inputs: adsk.core.CommandInputs) -> dict[str, object]:
         "expressions": {input_id: _expression(inputs, input_id) for input_id in value_ids},
         "values": {input_id: _value(inputs, input_id) for input_id in value_ids},
     }
+    if data["angleMode"] == "points":
+        start = _point_entity(inputs, START_POINT_ID)
+        end = _point_entity(inputs, END_POINT_ID)
+        start_token = getattr(start, "entityToken", "")
+        end_token = getattr(end, "entityToken", "")
+        if not start_token or not end_token:
+            raise ValueError("Fusion could not save a reference to the selected points.")
+        data.update(startPointToken=start_token, endPointToken=end_token,
+                    pointSignature=_point_signature(axis, start, end))
+    return data
 
 
 def _helix_nurbs(
@@ -394,7 +499,7 @@ def _create_or_update_helix(
 
     axis = _axis_entity(inputs)
     axis_origin, axis_direction = _axis_line(axis)
-    start_angle, end_angle, start_height, end_height, diameter, exponent, power_origin, power_rotation = _resolved_values(inputs)
+    start_angle, end_angle, start_height, end_height, diameter, exponent, power_origin, power_rotation = _resolved_values(inputs, sketch)
     if diameter <= GEOMETRY_TOLERANCE:
         raise ValueError("Diameter must be greater than zero.")
     if not math.isfinite(exponent) or exponent <= 0:
@@ -422,6 +527,8 @@ def _create_or_update_helix(
         exponent,
         power_origin,
         power_rotation,
+        end_radius=_point_radius(axis, _point_entity(inputs, END_POINT_ID))
+        if _selected_item(adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))) == ANGLE_POINTS_ITEM else None,
     )
     nurbs = _helix_nurbs(sketch, points)
 
@@ -442,6 +549,28 @@ def _create_or_update_helix(
 
 
 def _refresh_helix(spline: adsk.fusion.SketchFixedSpline, metadata: dict[str, object], design: adsk.fusion.Design) -> None:
+    if metadata.get("angleMode") == "points":
+        axis = _axis_by_token(metadata.get("axisToken", ""))
+        start = _point_by_token(metadata.get("startPointToken", ""))
+        end = _point_by_token(metadata.get("endPointToken", ""))
+        if not axis or not start or not end:
+            return
+        signature = _point_signature(axis, start, end)
+        if signature == metadata.get("pointSignature"):
+            return
+        try:
+            values = _point_values(spline.parentSketch, axis, start, end)
+        except ValueError:
+            return
+        origin, direction = _axis_line(axis)
+        points = _helix_points(spline.parentSketch, origin, direction, values[4] / 2,
+                               values[0], values[1], values[2], values[3],
+                               end_radius=_point_radius(axis, end))
+        if not spline.replaceGeometry(_helix_nurbs(spline.parentSketch, points)):
+            raise RuntimeError("Fusion could not refresh the fixed helix geometry.")
+        metadata["pointSignature"] = signature
+        spline.attributes.add(ATTRIBUTE_GROUP, ATTRIBUTE_NAME, json.dumps(metadata, separators=(",", ":"), sort_keys=True))
+        return
     expressions = metadata.get("expressions", {})
     old_values = metadata.get("values", {})
     if not isinstance(expressions, dict) or not isinstance(old_values, dict):
@@ -622,13 +751,22 @@ def _configure_command(
     )
 
     angle_end_mode = bool(metadata and metadata.get("angleMode") == "end")
+    angle_points_mode = bool(metadata and metadata.get("angleMode") == "points")
     angle_mode = inputs.addDropDownCommandInput(
         ANGLE_MODE_ID,
         "Angle definition",
         adsk.core.DropDownStyles.TextListDropDownStyle,
     )
     angle_mode.listItems.add(ANGLE_END_ITEM, angle_end_mode)
-    angle_mode.listItems.add(ANGLE_ROTATION_ITEM, not angle_end_mode)
+    angle_mode.listItems.add(ANGLE_ROTATION_ITEM, not angle_end_mode and not angle_points_mode)
+    angle_mode.listItems.add(ANGLE_POINTS_ITEM, angle_points_mode)
+
+    for point_id, label in ((START_POINT_ID, "Start point"), (END_POINT_ID, "End point")):
+        point_input = inputs.addSelectionInput(point_id, label, "Select a point")
+        for selection_filter in ("SketchPoints", "Vertices", "ConstructionPoints"):
+            point_input.addSelectionFilter(selection_filter)
+        point_input.setSelectionLimits(0, 1)
+    inputs.addTextBoxCommandInput(POINT_ERROR_ID, "", "", 2, True)
 
     start_angle = inputs.addValueInput(
         START_ANGLE_ID,
@@ -731,7 +869,7 @@ def _configure_command(
     command.inputChanged.add(input_changed)
     _handlers.append(input_changed)
 
-    validate = _ValidateInputsHandler()
+    validate = _ValidateInputsHandler(edit_token)
     command.validateInputs.add(validate)
     _handlers.append(validate)
 
@@ -745,7 +883,7 @@ def _configure_command(
 
     if metadata:
         axis_token = metadata.get("axisToken", "")
-        activate = _ActivateAxisHandler(axis_token if isinstance(axis_token, str) else "")
+        activate = _ActivateAxisHandler(axis_token if isinstance(axis_token, str) else "", metadata)
         command.activate.add(activate)
         _handlers.append(activate)
 
@@ -780,19 +918,26 @@ class _EditCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
 
 
 class _ActivateAxisHandler(adsk.core.CommandEventHandler):
-    def __init__(self, axis_token: str) -> None:
+    def __init__(self, axis_token: str, metadata: dict[str, object]) -> None:
         super().__init__()
         self._axis_token = axis_token
+        self._metadata = metadata
 
     def notify(self, args: adsk.core.CommandEventArgs) -> None:
         axis_input = adsk.core.SelectionCommandInput.cast(
             args.command.commandInputs.itemById(AXIS_ID)
         )
-        if axis_input.selectionCount:
-            return
-        axis = _axis_by_token(self._axis_token)
-        if axis:
-            axis_input.addSelection(axis)
+        if not axis_input.selectionCount:
+            axis = _axis_by_token(self._axis_token)
+            if axis:
+                axis_input.addSelection(axis)
+        _sync_axis_dependent_inputs(args.command.commandInputs)
+        for input_id, key in ((START_POINT_ID, "startPointToken"), (END_POINT_ID, "endPointToken")):
+            selection = adsk.core.SelectionCommandInput.cast(args.command.commandInputs.itemById(input_id))
+            token = self._metadata.get(key, "")
+            point = _point_by_token(token) if isinstance(token, str) and token else None
+            if point and not selection.selectionCount:
+                selection.addSelection(point)
         _sync_axis_dependent_inputs(args.command.commandInputs)
 
 
@@ -800,21 +945,30 @@ class _InputChangedHandler(adsk.core.InputChangedEventHandler):
     def notify(self, args: adsk.core.InputChangedEventArgs) -> None:
         if args.input.id in (ANGLE_MODE_ID, HEIGHT_MODE_ID):
             _sync_mode_visibility(args.inputs)
+            _sync_axis_dependent_inputs(args.inputs)
         elif args.input.id == AXIS_ID:
             _sync_axis_dependent_inputs(args.inputs)
 
 
 class _ValidateInputsHandler(adsk.core.ValidateInputsEventHandler):
+    def __init__(self, edit_token: str = "") -> None:
+        super().__init__()
+        self._edit_token = edit_token
+
     def notify(self, args: adsk.core.ValidateInputsEventArgs) -> None:
         try:
             inputs = args.inputs
+            error_input = adsk.core.TextBoxCommandInput.cast(inputs.itemById(POINT_ERROR_ID))
+            error_input.text = ""
             axis_input = adsk.core.SelectionCommandInput.cast(inputs.itemById(AXIS_ID))
             if axis_input.selectionCount != 1:
                 args.areInputsValid = False
                 return
 
             _axis_line(axis_input.selection(0).entity)
-            start_angle, end_angle, start_height, end_height, diameter, exponent, power_origin, power_rotation = _resolved_values(inputs)
+            existing = _fixed_spline_by_token(self._edit_token) if self._edit_token else None
+            sketch = existing.parentSketch if existing else _active_sketch()
+            start_angle, end_angle, start_height, end_height, diameter, exponent, power_origin, power_rotation = _resolved_values(inputs, sketch)
             if diameter <= GEOMETRY_TOLERANCE or not math.isfinite(exponent) or exponent <= 0:
                 args.areInputsValid = False
                 return
@@ -837,7 +991,9 @@ class _ValidateInputsHandler(adsk.core.ValidateInputsEventHandler):
                 args.areInputsValid = False
                 return
             args.areInputsValid = True
-        except Exception:
+        except Exception as exc:
+            if _selected_item(adsk.core.DropDownCommandInput.cast(args.inputs.itemById(ANGLE_MODE_ID))) == ANGLE_POINTS_ITEM:
+                adsk.core.TextBoxCommandInput.cast(args.inputs.itemById(POINT_ERROR_ID)).text = str(exc)
             args.areInputsValid = False
 
 
