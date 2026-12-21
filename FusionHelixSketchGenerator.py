@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import math
 import traceback
+import tempfile
+from pathlib import Path
+from typing import NamedTuple, Callable
 
 import adsk.core
 import adsk.fusion
@@ -17,6 +20,8 @@ EDIT_COMMAND_ID = "combot_FusionHelixSketchGenerator_editHelix"
 EDIT_COMMAND_NAME = "Edit Helix..."
 EDIT_COMMAND_DESCRIPTION = "Edit this generated helix."
 PANEL_ID = "SketchCreatePanel"
+REFRESH_COMMAND_ID = "combot_FusionHelixSketchGenerator_refreshCurves"
+REFRESH_EVENT_ID = "combot_FusionHelixSketchGenerator_refresh"
 
 # Keep the original attribute group so helices created by older versions remain editable.
 ATTRIBUTE_GROUP = "combot_myHelixGenerator"
@@ -31,9 +36,11 @@ ANGLE_MODE_ID = "angleMode"
 ANGLE_END_ITEM = "Start and end angles"
 ANGLE_ROTATION_ITEM = "Start angle and rotation"
 ANGLE_POINTS_ITEM = "Start and End Point"
+ANGLE_POINT_ROTATION_ITEM = "Start Point and Rotation"
 START_POINT_ID = "startPoint"
 END_POINT_ID = "endPoint"
 POINT_ERROR_ID = "pointError"
+PREVIEW_ERROR_ID = "previewError"
 START_ANGLE_ID = "startAngle"
 END_ANGLE_ID = "endAngle"
 ROTATION_ID = "rotation"
@@ -42,6 +49,8 @@ HEIGHT_MODE_ID = "heightMode"
 HEIGHT_END_ITEM = "Start and end heights"
 HEIGHT_DISTANCE_ITEM = "Offset and axial distance"
 HEIGHT_POWER_ITEM = "Offset, axial distance and power"
+HEIGHT_POINT_ITEM = "Start point and height"
+HEIGHT_POINT_ID = "heightPoint"
 START_HEIGHT_ID = "startHeight"
 END_HEIGHT_ID = "endHeight"
 AXIAL_DISTANCE_ID = "axialDistance"
@@ -74,6 +83,10 @@ _handlers: list[object] = []
 _marking_menu_handler: object | None = None
 _pending_edit_token = ""
 _refreshing = False
+_command_active = False
+_refresh_event = None
+_refresh_pending = False
+_paused_designs = []
 
 
 def _ui() -> adsk.core.UserInterface | None:
@@ -151,32 +164,44 @@ def _sync_mode_visibility(inputs: adsk.core.CommandInputs) -> None:
     angle_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))
     use_end_angle = _selected_item(angle_mode) == ANGLE_END_ITEM
     use_points = _selected_item(angle_mode) == ANGLE_POINTS_ITEM
-    inputs.itemById(START_ANGLE_ID).isVisible = not use_points
-    inputs.itemById(START_POINT_ID).isVisible = use_points
+    use_point_rotation = _selected_item(angle_mode) == ANGLE_POINT_ROTATION_ITEM
+    use_start_point = use_points or use_point_rotation
+    inputs.itemById(START_ANGLE_ID).isVisible = not use_start_point
+    inputs.itemById(START_POINT_ID).isVisible = use_start_point
     inputs.itemById(END_POINT_ID).isVisible = use_points
-    inputs.itemById(POINT_ERROR_ID).isVisible = use_points
+    height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
+    use_height_point = _selected_item(height_mode) == HEIGHT_POINT_ITEM and not use_start_point
+    inputs.itemById(POINT_ERROR_ID).isVisible = use_start_point or use_height_point
     inputs.itemById(END_ANGLE_ID).isVisible = use_end_angle
     inputs.itemById(ROTATION_ID).isVisible = not use_end_angle and not use_points
 
     height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
     use_end_height = _selected_item(height_mode) == HEIGHT_END_ITEM
     use_power = _selected_item(height_mode) == HEIGHT_POWER_ITEM
-    inputs.itemById(END_HEIGHT_ID).isVisible = use_end_height
-    inputs.itemById(AXIAL_DISTANCE_ID).isVisible = not use_end_height
-    inputs.itemById(HEIGHT_EXPONENT_ID).isVisible = use_power
-    inputs.itemById(POWER_ORIGIN_ID).isVisible = use_power
-    inputs.itemById(POWER_END_ID).isVisible = use_power and use_end_angle
-    inputs.itemById(POWER_ROTATION_ID).isVisible = use_power and not use_end_angle
+    inputs.itemById(HEIGHT_POINT_ID).isVisible = use_height_point
+    inputs.itemById(START_HEIGHT_ID).isVisible = not use_point_rotation and not use_height_point
+    inputs.itemById(END_HEIGHT_ID).isVisible = use_end_height and not use_point_rotation
+    inputs.itemById(AXIAL_DISTANCE_ID).isVisible = not use_end_height or use_point_rotation
+    inputs.itemById(HEIGHT_EXPONENT_ID).isVisible = use_power and not use_point_rotation
+    inputs.itemById(POWER_ORIGIN_ID).isVisible = use_power and not use_point_rotation
+    inputs.itemById(POWER_END_ID).isVisible = use_power and use_end_angle and not use_point_rotation
+    inputs.itemById(POWER_ROTATION_ID).isVisible = use_power and not use_end_angle and not use_point_rotation
 
 
 def _sync_axis_dependent_inputs(inputs: adsk.core.CommandInputs) -> None:
     axis_input = adsk.core.SelectionCommandInput.cast(inputs.itemById(AXIS_ID))
     enabled = axis_input.selectionCount == 1
-    use_points = _selected_item(adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))) == ANGLE_POINTS_ITEM
+    mode = _selected_item(adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID)))
+    use_points = mode == ANGLE_POINTS_ITEM
+    use_point_rotation = mode == ANGLE_POINT_ROTATION_ITEM
     for input_id in AXIS_DEPENDENT_INPUT_IDS:
-        inputs.itemById(input_id).isEnabled = enabled and (not use_points or input_id == ANGLE_MODE_ID)
-    for input_id in (START_POINT_ID, END_POINT_ID):
-        inputs.itemById(input_id).isEnabled = enabled and use_points
+        inputs.itemById(input_id).isEnabled = enabled and (
+            not (use_points or use_point_rotation) or input_id == ANGLE_MODE_ID
+            or (use_point_rotation and input_id in (ROTATION_ID, AXIAL_DISTANCE_ID)))
+    inputs.itemById(START_POINT_ID).isEnabled = enabled and (use_points or use_point_rotation)
+    inputs.itemById(END_POINT_ID).isEnabled = enabled and use_points
+    height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
+    inputs.itemById(HEIGHT_POINT_ID).isEnabled = enabled and not (use_points or use_point_rotation) and _selected_item(height_mode) == HEIGHT_POINT_ITEM
 
 
 def _axis_line(entity: adsk.core.Base) -> tuple[adsk.core.Point3D, adsk.core.Vector3D]:
@@ -264,27 +289,44 @@ def _point_geometry(entity: adsk.core.Base) -> adsk.core.Point3D:
 def _point_entity(inputs: adsk.core.CommandInputs, input_id: str) -> adsk.core.Base:
     selection = adsk.core.SelectionCommandInput.cast(inputs.itemById(input_id))
     if selection.selectionCount != 1:
-        raise ValueError("Select both a start point and an end point.")
+        label = "axial start point" if input_id == HEIGHT_POINT_ID else "start point" if input_id == START_POINT_ID else "end point"
+        raise ValueError(f"Select an {label}." if input_id == HEIGHT_POINT_ID else f"Select a {label}.")
     entity = selection.selection(0).entity
     _point_geometry(entity)
     return entity
 
 
-def _point_values(sketch, axis_entity, start_entity, end_entity):
+def _point_height(axis_entity, point_entity):
+    origin, direction = _axis_line(axis_entity)
+    axis = _normalized_components(direction)
+    point = _point_geometry(point_entity)
+    return sum((coordinate - base) * component for coordinate, base, component in zip(
+        (point.x, point.y, point.z), (origin.x, origin.y, origin.z), axis))
+
+
+def _point_coordinates(sketch, axis_entity, point_entity):
     origin, direction = _axis_line(axis_entity)
     axis = _normalized_components(direction)
     u, v = _radial_basis(sketch, axis)
-    coordinates = []
-    for entity in (start_entity, end_entity):
-        point = _point_geometry(entity)
-        delta = (point.x - origin.x, point.y - origin.y, point.z - origin.z)
-        height = sum(a * b for a, b in zip(delta, axis))
-        x = sum(a * b for a, b in zip(delta, u))
-        y = sum(a * b for a, b in zip(delta, v))
-        coordinates.append((height, math.hypot(x, y), math.atan2(y, x)))
-    (start_height, start_radius, start_angle), (end_height, end_radius, end_angle) = coordinates
-    if min(start_radius, end_radius) <= GEOMETRY_TOLERANCE:
-        raise ValueError("Both points must be away from the axis.")
+    point = _point_geometry(point_entity)
+    delta = (point.x - origin.x, point.y - origin.y, point.z - origin.z)
+    height = sum(a * b for a, b in zip(delta, axis))
+    x = sum(a * b for a, b in zip(delta, u))
+    y = sum(a * b for a, b in zip(delta, v))
+    radius = math.hypot(x, y)
+    if radius <= GEOMETRY_TOLERANCE:
+        raise ValueError("The selected point must be away from the axis.")
+    return height, radius, math.atan2(y, x)
+
+
+def _point_rotation_values(sketch, axis, start, rotation, distance):
+    height, radius, angle = _point_coordinates(sketch, axis, start)
+    return angle, angle + rotation, height, height + distance, 2 * radius, 1.0, None, None
+
+
+def _point_values(sketch, axis_entity, start_entity, end_entity):
+    start_height, start_radius, start_angle = _point_coordinates(sketch, axis_entity, start_entity)
+    end_height, end_radius, end_angle = _point_coordinates(sketch, axis_entity, end_entity)
     sweep = (end_angle - start_angle) % (2 * math.pi)
     if sweep == 0:
         sweep = 2 * math.pi
@@ -305,12 +347,15 @@ def _point_radius(axis_entity, point_entity):
     return math.sqrt(sum((d - height * a) ** 2 for d, a in zip(delta, axis)))
 
 
-def _point_signature(axis_entity, start_entity, end_entity):
+def _point_signature(axis_entity, start_entity, end_entity=None):
     origin, direction = _axis_line(axis_entity)
     start = _point_geometry(start_entity)
-    end = _point_geometry(end_entity)
-    return [origin.x, origin.y, origin.z, direction.x, direction.y, direction.z,
-            start.x, start.y, start.z, end.x, end.y, end.z]
+    signature = [origin.x, origin.y, origin.z, direction.x, direction.y, direction.z,
+                 start.x, start.y, start.z]
+    if end_entity:
+        end = _point_geometry(end_entity)
+        signature.extend((end.x, end.y, end.z))
+    return signature
 
 
 def _point_by_token(token):
@@ -384,19 +429,24 @@ def _expression(inputs: adsk.core.CommandInputs, input_id: str) -> str:
 
 def _resolved_values(inputs: adsk.core.CommandInputs, sketch=None) -> tuple[float, float, float, float, float, float, float | None, float | None]:
     angle_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))
-    if _selected_item(angle_mode) == ANGLE_POINTS_ITEM:
+    if _selected_item(angle_mode) in (ANGLE_POINTS_ITEM, ANGLE_POINT_ROTATION_ITEM):
         sketch = sketch or _active_sketch()
         if not sketch:
             raise ValueError("An active sketch is required.")
-        return _point_values(sketch, _axis_entity(inputs), _point_entity(inputs, START_POINT_ID), _point_entity(inputs, END_POINT_ID))
+        axis = _axis_entity(inputs)
+        start = _point_entity(inputs, START_POINT_ID)
+        if _selected_item(angle_mode) == ANGLE_POINT_ROTATION_ITEM:
+            return _point_rotation_values(sketch, axis, start, _value(inputs, ROTATION_ID), _value(inputs, AXIAL_DISTANCE_ID))
+        return _point_values(sketch, axis, start, _point_entity(inputs, END_POINT_ID))
     start_angle = _value(inputs, START_ANGLE_ID)
     if _selected_item(angle_mode) == ANGLE_END_ITEM:
         end_angle = _value(inputs, END_ANGLE_ID)
     else:
         end_angle = start_angle + _value(inputs, ROTATION_ID)
 
-    start_height = _value(inputs, START_HEIGHT_ID)
     height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
+    start_height = (_point_height(_axis_entity(inputs), _point_entity(inputs, HEIGHT_POINT_ID))
+                    if _selected_item(height_mode) == HEIGHT_POINT_ITEM else _value(inputs, START_HEIGHT_ID))
     if _selected_item(height_mode) == HEIGHT_END_ITEM:
         end_height = _value(inputs, END_HEIGHT_ID)
     else:
@@ -447,24 +497,34 @@ def _metadata_from_inputs(inputs: adsk.core.CommandInputs) -> dict[str, object]:
         "axisToken": axis_token,
         "angleMode": (
             "end" if _selected_item(angle_mode) == ANGLE_END_ITEM else
-            "points" if _selected_item(angle_mode) == ANGLE_POINTS_ITEM else "rotation"
+            "points" if _selected_item(angle_mode) == ANGLE_POINTS_ITEM else
+            "pointRotation" if _selected_item(angle_mode) == ANGLE_POINT_ROTATION_ITEM else "rotation"
         ),
         "heightMode": (
             "end" if _selected_item(height_mode) == HEIGHT_END_ITEM else
-            "power" if _selected_item(height_mode) == HEIGHT_POWER_ITEM else "distance"
+            "power" if _selected_item(height_mode) == HEIGHT_POWER_ITEM else
+            "point" if _selected_item(height_mode) == HEIGHT_POINT_ITEM else "distance"
         ),
         "expressions": {input_id: _expression(inputs, input_id) for input_id in value_ids},
         "values": {input_id: _value(inputs, input_id) for input_id in value_ids},
     }
-    if data["angleMode"] == "points":
+    if data["angleMode"] in ("points", "pointRotation"):
         start = _point_entity(inputs, START_POINT_ID)
-        end = _point_entity(inputs, END_POINT_ID)
         start_token = getattr(start, "entityToken", "")
-        end_token = getattr(end, "entityToken", "")
-        if not start_token or not end_token:
+        end = _point_entity(inputs, END_POINT_ID) if data["angleMode"] == "points" else None
+        end_token = getattr(end, "entityToken", "") if end else ""
+        if not start_token or (end and not end_token):
             raise ValueError("Fusion could not save a reference to the selected points.")
-        data.update(startPointToken=start_token, endPointToken=end_token,
-                    pointSignature=_point_signature(axis, start, end))
+        data.update(startPointToken=start_token, pointSignature=_point_signature(axis, start, end))
+        if end:
+            data["endPointToken"] = end_token
+    if data["heightMode"] == "point" and data["angleMode"] not in ("points", "pointRotation"):
+        point = _point_entity(inputs, HEIGHT_POINT_ID)
+        token = getattr(point, "entityToken", "")
+        if not token:
+            raise ValueError("Fusion could not save a reference to the axial start point.")
+        data["heightPointToken"] = token
+        data["heightPointSignature"] = _point_signature(axis, point)
     return data
 
 
@@ -485,6 +545,222 @@ def _helix_nurbs(
         fitted.deleteMe()
 
 
+
+def _interpolated_nurbs(fit_points: adsk.core.ObjectCollection) -> adsk.core.NurbsCurve3D:
+    """Interpolate the sampled points without adding temporary sketch geometry.
+
+    A natural cubic interpolant is expressed as connected cubic Bezier pieces.
+    The pieces share first and second derivatives at their joins.
+    """
+    points = [fit_points.item(index) for index in range(fit_points.count)]
+    count = len(points)
+    if count < 2:
+        raise ValueError("At least two points are required to create a helix.")
+    coordinates = [(point.x, point.y, point.z) for point in points]
+    # Solve the tridiagonal natural-cubic system independently in each dimension.
+    second = [[0.0, 0.0, 0.0] for _ in points]
+    upper = [0.0] * count
+    rhs = [[0.0, 0.0, 0.0] for _ in points]
+    for index in range(1, count - 1):
+        denominator = 4.0 - upper[index - 1]
+        upper[index] = 1.0 / denominator
+        for dimension in range(3):
+            difference = (coordinates[index + 1][dimension] - 2 * coordinates[index][dimension]
+                          + coordinates[index - 1][dimension])
+            rhs[index][dimension] = (6 * difference - rhs[index - 1][dimension]) / denominator
+    for index in range(count - 2, 0, -1):
+        for dimension in range(3):
+            second[index][dimension] = rhs[index][dimension] - upper[index] * second[index + 1][dimension]
+
+    controls = [points[0]]
+    for index in range(count - 1):
+        a, b = coordinates[index], coordinates[index + 1]
+        left, right = second[index], second[index + 1]
+        first = [a[d] + ((b[d] - a[d]) - (2 * left[d] + right[d]) / 6) / 3 for d in range(3)]
+        last = [b[d] - ((b[d] - a[d]) + (left[d] + 2 * right[d]) / 6) / 3 for d in range(3)]
+        controls.extend((adsk.core.Point3D.create(*first), adsk.core.Point3D.create(*last), points[index + 1]))
+    knots = [0.0] * 4
+    for index in range(1, count - 1):
+        knots.extend([index / (count - 1)] * 3)
+    knots.extend([1.0] * 4)
+    curve = adsk.core.NurbsCurve3D.createNonRational(controls, 3, knots, False)
+    if not curve:
+        raise RuntimeError("Fusion could not create the interpolated helix curve.")
+    return curve
+
+
+def _curve_for_metadata(sketch, points, metadata):
+    # Keep the previous interpolation path for existing numeric-only helices.
+    if metadata.get("angleMode") in ("points", "pointRotation") or metadata.get("heightMode") == "point":
+        return _interpolated_nurbs(points)
+    return _helix_nurbs(sketch, points)
+
+
+class _ReplacementError(RuntimeError):
+    """The curve is valid but Fusion refused to update the sketch entity."""
+
+
+def _replace_helix(spline, curve):
+    """Keep the entity and its references, including on automatic refresh."""
+    try:
+        if spline.replaceGeometry(curve):
+            return
+        raise RuntimeError("Fusion refused the geometry replacement.")
+    except Exception as exc:
+        sketch = spline.parentSketch
+        # Only defer in the sketch Fusion is already editing, where the
+        # timeline is rolled back. Never change another caller's defer state.
+        if ("VCS_SKETCH_SOLVING_FAILED" not in str(exc)
+                or sketch != _active_sketch() or sketch.isComputeDeferred):
+            raise _ReplacementError(f"Could not update the existing helix: {exc}") from exc
+
+    try:
+        sketch.isComputeDeferred = True
+        try:
+            if not spline.replaceGeometry(curve):
+                raise RuntimeError("Fusion refused the geometry replacement.")
+        finally:
+            sketch.isComputeDeferred = False
+        if sketch.healthState == adsk.fusion.FeatureHealthStates.ErrorFeatureHealthState:
+            raise RuntimeError(sketch.errorOrWarningMessage or "Sketch solve failed.")
+    except Exception as exc:
+        raise _ReplacementError(f"Could not update the existing helix after retry: {exc}") from exc
+
+
+class _EndpointMismatch(_ReplacementError):
+    """Fusion reported success without moving the endpoints."""
+
+
+def _matches_endpoints(spline, start, end=None):
+    ok, actual_start, actual_end = spline.geometry.evaluator.getEndPoints()
+    return ok and actual_start.isEqualTo(start) and (end is None or actual_end.isEqualTo(end))
+
+
+def _verify_update(spline, target):
+    ok, start, end = target.evaluator.getEndPoints()
+    if not ok or not _matches_endpoints(spline, start, end):
+        raise _EndpointMismatch("Fusion left the helix endpoints out of position.")
+
+
+def _solver_snapshot(spline, target):
+    """Capture sketch-space evidence before Fusion attempts a solve."""
+    def xyz(point):
+        return [round(10 * value, 8) for value in (point.x, point.y, point.z)]
+
+    def describe(entity):
+        info = {"type": entity.objectType.split("::")[-1]}
+        for name in ("isFixed", "isReference", "isFullyConstrained"):
+            try:
+                info[name] = getattr(entity, name)
+            except Exception:
+                pass
+        for name in ("geometricConstraints", "sketchDimensions"):
+            try:
+                items = getattr(entity, name)
+                info[name] = [item.objectType.split("::")[-1] for item in items]
+            except Exception as exc:
+                info[name] = str(exc)
+        return info
+
+    result = {}
+    try:
+        ok, start, end = target.evaluator.getEndPoints()
+        if not ok:
+            return {"error": "Cannot evaluate target endpoints"}
+        result["target_mm"] = [xyz(start), xyz(end)]
+        result["spline"] = describe(spline)
+        result["control_points"] = [spline.geometry.controlPointCount, target.controlPointCount]
+        for key, point, destination in (("start", spline.startSketchPoint, start),
+                                        ("end", spline.endSketchPoint, end)):
+            info = result[key] = describe(point)
+            info["old_mm"] = xyz(point.geometry)
+            info["move_mm"] = round(10 * destination.distanceTo(point.geometry), 8)
+            info["coincident_with"] = []
+            for constraint in point.geometricConstraints:
+                coincidence = adsk.fusion.CoincidentConstraint.cast(constraint)
+                if not coincidence:
+                    continue
+                other = coincidence.entity if coincidence.point == point else coincidence.point
+                link = describe(other)
+                info["coincident_with"].append(link)
+                peer = adsk.fusion.SketchPoint.cast(other)
+                if peer:
+                    link["position_mm"] = xyz(peer.geometry)
+                    link["target_gap_mm"] = round(10 * destination.distanceTo(peer.geometry), 8)
+                    link["connected"] = [describe(item) for item in peer.connectedEntities]
+                else:
+                    for side in ("startSketchPoint", "endSketchPoint"):
+                        endpoint = getattr(other, side, None)
+                        if endpoint:
+                            link[side] = xyz(endpoint.geometry)
+                            link[side + "_gap_mm"] = round(10 * destination.distanceTo(endpoint.geometry), 8)
+            info["connected"] = []
+            for entity in point.connectedEntities:
+                if entity == spline:
+                    continue
+                other = describe(entity)
+                info["connected"].append(other)
+                line = adsk.fusion.SketchLine.cast(entity)
+                if line:
+                    far = line.endSketchPoint if line.startSketchPoint == point else line.startSketchPoint
+                    other["far_mm"] = xyz(far.geometry)
+                    other["far_fixed"] = far.isFullyConstrained
+                    other["length_mm"] = round(10 * point.geometry.distanceTo(far.geometry), 8)
+                    other["target_gap_mm"] = round(10 * destination.distanceTo(far.geometry), 8)
+    except Exception as exc:
+        result["inspection_error"] = str(exc)
+    return result
+
+
+def _record_solve(snapshot, outcome):
+    # Bound diagnostics to the most recent edits. Never let logging affect a solve.
+    try:
+        path = Path(tempfile.gettempdir()) / "FusionHelixSketchGenerator-solves.jsonl"
+        if path.is_symlink():
+            return
+        mode = "w" if path.exists() and path.stat().st_size > 500000 else "a"
+        with path.open(mode, encoding="utf-8") as log:
+            log.write(json.dumps(dict(snapshot, outcome=outcome)) + "\n")
+    except Exception:
+        pass
+
+
+def _axial_extension(sketch, origin, direction, start_angle, end_angle, start_height, end_height, diameter):
+    # Fusion uses cm. Extend 0.5 mm in the direction of travel.
+    extended = end_height + math.copysign(0.05, end_height - start_height)
+    return _interpolated_nurbs(_helix_points(
+        sketch, origin, direction, diameter / 2, start_angle, end_angle, start_height, extended))
+
+
+def _edit_helix_geometry(spline, target, axial_retry=None):
+    snapshot = _solver_snapshot(spline, target)
+    try:
+        try:
+            _replace_helix(spline, target)
+        except _ReplacementError as exc:
+            if axial_retry is None or "VCS_SKETCH_SOLVING_FAILED" not in str(exc):
+                raise
+            # Only in an edit transaction. Keep the same rotation, radius and
+            # start point while moving the constrained end axially first.
+            snapshot["direct_error"] = str(exc)
+            snapshot["stage"] = "axial extension"
+            intermediate = axial_retry()
+            if not spline.replaceGeometry(intermediate):
+                raise _ReplacementError("Fusion refused the axial extension.")
+            _verify_update(spline, intermediate)
+            snapshot["after_extension"] = _solver_snapshot(spline, target)
+            snapshot["stage"] = "exact target"
+            if not spline.replaceGeometry(target):
+                raise _ReplacementError("Fusion refused the requested axial distance.")
+        _verify_update(spline, target)
+        if snapshot.get("end", {}).get("coincident_with"):
+            snapshot["after_update"] = _solver_snapshot(spline, target)
+    except Exception as exc:
+        _record_solve(snapshot, str(exc))
+        raise
+    _record_solve(snapshot, "verified")
+
+
 def _create_or_update_helix(
     inputs: adsk.core.CommandInputs,
     edit_token: str = "",
@@ -500,6 +776,8 @@ def _create_or_update_helix(
     axis = _axis_entity(inputs)
     axis_origin, axis_direction = _axis_line(axis)
     start_angle, end_angle, start_height, end_height, diameter, exponent, power_origin, power_rotation = _resolved_values(inputs, sketch)
+    # Capture references before creating or replacing sketch geometry.
+    metadata = _metadata_from_inputs(inputs)
     if diameter <= GEOMETRY_TOLERANCE:
         raise ValueError("Diameter must be greater than zero.")
     if not math.isfinite(exponent) or exponent <= 0:
@@ -530,47 +808,158 @@ def _create_or_update_helix(
         end_radius=_point_radius(axis, _point_entity(inputs, END_POINT_ID))
         if _selected_item(adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))) == ANGLE_POINTS_ITEM else None,
     )
-    nurbs = _helix_nurbs(sketch, points)
+    try:
+        nurbs = _curve_for_metadata(sketch, points, metadata)
+    except Exception as exc:
+        raise RuntimeError(f"Could not generate the helix curve: {exc}") from exc
 
     if existing:
-        if not existing.replaceGeometry(nurbs):
-            raise RuntimeError("Fusion could not update the fixed helix geometry.")
-        spline = existing
+        def axial_retry():
+            return _axial_extension(sketch, axis_origin, axis_direction, start_angle,
+                                    end_angle, start_height, end_height, diameter)
+
+        design = _active_design()
+        updates = [_Update(existing, nurbs, metadata,
+                           axial_retry if metadata["angleMode"] == "pointRotation" else None)]
+        for peer in sketch.sketchCurves.sketchFixedSplines:
+            if peer == existing:
+                continue
+            data = _load_metadata(peer)
+            if data:
+                update = _prepare_refresh(peer, data, design)
+                if update:
+                    updates.append(update)
+        _apply_updates(design, updates)
+        return existing
     else:
-        spline = sketch.sketchCurves.sketchFixedSplines.addByNurbsCurve(nurbs)
+        try:
+            spline = sketch.sketchCurves.sketchFixedSplines.addByNurbsCurve(nurbs)
+        except Exception as exc:
+            raise RuntimeError(f"Could not add the helix to the sketch: {exc}") from exc
         if not spline:
             raise RuntimeError("Fusion did not create the fixed helix spline.")
 
-    metadata = _metadata_from_inputs(inputs)
     encoded = json.dumps(metadata, separators=(",", ":"), sort_keys=True)
     if not spline.attributes.add(ATTRIBUTE_GROUP, ATTRIBUTE_NAME, encoded):
         raise RuntimeError("Fusion could not save the helix parameters.")
     return spline
 
 
-def _refresh_helix(spline: adsk.fusion.SketchFixedSpline, metadata: dict[str, object], design: adsk.fusion.Design) -> None:
-    if metadata.get("angleMode") == "points":
+class _Update(NamedTuple):
+    spline: adsk.fusion.SketchFixedSpline
+    target: adsk.core.NurbsCurve3D
+    metadata: dict
+    retry: Callable | None = None
+
+
+def _solve_group(sketch, updates, extend=False):
+    curves = [(u.spline, u.retry() if extend and u.retry else u.target) for u in updates]
+    sketch.isComputeDeferred = True
+    try:
+        for spline, curve in curves:
+            if not spline.replaceGeometry(curve):
+                raise _ReplacementError("Fusion refused a grouped helix update.")
+    finally:
+        sketch.isComputeDeferred = False
+    if sketch.healthState == adsk.fusion.FeatureHealthStates.ErrorFeatureHealthState:
+        raise _ReplacementError(sketch.errorOrWarningMessage or "Sketch solve failed.")
+    for spline, curve in curves:
+        _verify_update(spline, curve)
+
+
+def _apply_updates(design, updates):
+    """All targets in this sketch are prepared before any spline is replaced."""
+    if not updates:
+        return
+    first = updates[0]
+    sketch = first.spline.parentSketch
+    if len(updates) == 1:
+        _edit_helix_geometry(first.spline, first.target, first.retry)
+    else:
+        if sketch.isComputeDeferred:
+            raise _ReplacementError("The sketch is already deferring computation.")
+        # With downstream features Fusion requires the timeline immediately
+        # after the sketch while deferred edits are made.
+        marker = None
+        if sketch != _active_sketch() and sketch.timelineObject:
+            timeline = design.timeline
+            marker = timeline.markerPosition
+            if not sketch.timelineObject.rollTo(False):
+                raise _ReplacementError("Could not position the timeline for grouped editing.")
+        try:
+            try:
+                _solve_group(sketch, updates)
+            except Exception as exc:
+                if "VCS_SKETCH_SOLVING_FAILED" not in str(exc) or not any(u.retry for u in updates):
+                    raise
+                _solve_group(sketch, updates, extend=True)
+                _solve_group(sketch, updates)
+        finally:
+            if marker is not None:
+                timeline.markerPosition = marker
+        if marker is not None:
+            for update in updates:
+                _verify_update(update.spline, update.target)
+    for update in updates:
+        encoded = json.dumps(update.metadata, separators=(",", ":"), sort_keys=True)
+        if not update.spline.attributes.add(ATTRIBUTE_GROUP, ATTRIBUTE_NAME, encoded):
+            raise RuntimeError("Fusion could not save the refreshed helix parameters.")
+
+
+def _prepare_refresh(spline, metadata, design, pending_edits=None):
+    """The idle check collects tokens only. Build curves inside the command."""
+    metadata = dict(metadata)
+    if metadata.get("angleMode") in ("points", "pointRotation"):
         axis = _axis_by_token(metadata.get("axisToken", ""))
         start = _point_by_token(metadata.get("startPointToken", ""))
-        end = _point_by_token(metadata.get("endPointToken", ""))
-        if not axis or not start or not end:
+        point_rotation = metadata.get("angleMode") == "pointRotation"
+        end = None if point_rotation else _point_by_token(metadata.get("endPointToken", ""))
+        if not axis or not start or (not point_rotation and not end):
             return
         signature = _point_signature(axis, start, end)
-        if signature == metadata.get("pointSignature"):
+        expressions = metadata.get("expressions", {})
+        old_values = metadata.get("values", {})
+        values = dict(old_values) if isinstance(old_values, dict) else {}
+        if point_rotation:
+            if not isinstance(expressions, dict):
+                return
+            for input_id, unit in ((ROTATION_ID, "deg"), (AXIAL_DISTANCE_ID, design.unitsManager.defaultLengthUnits)):
+                expression = expressions.get(input_id)
+                if not isinstance(expression, str) or not design.unitsManager.isValidExpression(expression, unit):
+                    return
+                values[input_id] = design.unitsManager.evaluateExpression(expression, unit)
+        if signature == metadata.get("pointSignature") and (not point_rotation or all(
+            isinstance(old_values.get(i), (int, float)) and math.isclose(values[i], old_values[i], rel_tol=1e-10, abs_tol=1e-10)
+            for i in (ROTATION_ID, AXIAL_DISTANCE_ID)
+        )):
+            sketch = spline.parentSketch
+            if _matches_endpoints(spline, sketch.modelToSketchSpace(_point_geometry(start)),
+                                  sketch.modelToSketchSpace(_point_geometry(end)) if end else None):
+                return
+        if pending_edits is not None:
+            # The idle callback is not a transaction. Re-resolve the inputs in
+            # execute so a failed second step can never commit an extension.
+            pending_edits.append(spline.entityToken)
             return
         try:
-            values = _point_values(spline.parentSketch, axis, start, end)
+            resolved = (_point_rotation_values(spline.parentSketch, axis, start, values[ROTATION_ID], values[AXIAL_DISTANCE_ID])
+                        if point_rotation else _point_values(spline.parentSketch, axis, start, end))
+            if abs(resolved[1] - resolved[0]) <= GEOMETRY_TOLERANCE and abs(resolved[3] - resolved[2]) <= GEOMETRY_TOLERANCE:
+                return
+            origin, direction = _axis_line(axis)
+            points = _helix_points(spline.parentSketch, origin, direction, resolved[4] / 2,
+                                   resolved[0], resolved[1], resolved[2], resolved[3],
+                                   end_radius=None if point_rotation else _point_radius(axis, end))
         except ValueError:
             return
-        origin, direction = _axis_line(axis)
-        points = _helix_points(spline.parentSketch, origin, direction, values[4] / 2,
-                               values[0], values[1], values[2], values[3],
-                               end_radius=_point_radius(axis, end))
-        if not spline.replaceGeometry(_helix_nurbs(spline.parentSketch, points)):
-            raise RuntimeError("Fusion could not refresh the fixed helix geometry.")
+        target = _curve_for_metadata(spline.parentSketch, points, metadata)
         metadata["pointSignature"] = signature
-        spline.attributes.add(ATTRIBUTE_GROUP, ATTRIBUTE_NAME, json.dumps(metadata, separators=(",", ":"), sort_keys=True))
-        return
+        if point_rotation:
+            metadata["values"] = values
+            def axial_retry():
+                return _axial_extension(spline.parentSketch, origin, direction, *resolved[:5])
+            return _Update(spline, target, metadata, axial_retry)
+        return _Update(spline, target, metadata)
     expressions = metadata.get("expressions", {})
     old_values = metadata.get("values", {})
     if not isinstance(expressions, dict) or not isinstance(old_values, dict):
@@ -578,8 +967,18 @@ def _refresh_helix(spline: adsk.fusion.SketchFixedSpline, metadata: dict[str, ob
     angle_mode = metadata.get("angleMode")
     height_mode = metadata.get("heightMode")
     active_ids = [START_ANGLE_ID, END_ANGLE_ID if angle_mode == "end" else ROTATION_ID,
-                  START_HEIGHT_ID, END_HEIGHT_ID if height_mode == "end" else AXIAL_DISTANCE_ID,
-                  DIAMETER_ID]
+                  END_HEIGHT_ID if height_mode == "end" else AXIAL_DISTANCE_ID, DIAMETER_ID]
+    if height_mode != "point":
+        active_ids.append(START_HEIGHT_ID)
+    height_axis = None
+    height_point = None
+    height_signature = None
+    if height_mode == "point":
+        height_axis = _axis_by_token(metadata.get("axisToken", ""))
+        height_point = _point_by_token(metadata.get("heightPointToken", ""))
+        if not height_axis or not height_point:
+            return
+        height_signature = _point_signature(height_axis, height_point)
     if height_mode == "power":
         active_ids.append(HEIGHT_EXPONENT_ID)
         if POWER_ORIGIN_ID in expressions:
@@ -595,13 +994,14 @@ def _refresh_helix(spline: adsk.fusion.SketchFixedSpline, metadata: dict[str, ob
         if not isinstance(expression, str) or not units.isValidExpression(expression, unit):
             return
         values[input_id] = units.evaluateExpression(expression, unit)
-    if all(isinstance(old_values.get(input_id), (int, float)) and
+    if (height_mode != "point" or height_signature == metadata.get("heightPointSignature")) and all(
+           isinstance(old_values.get(input_id), (int, float)) and
            math.isclose(values[input_id], old_values[input_id], rel_tol=1e-10, abs_tol=1e-10)
            for input_id in active_ids):
         return
     start_angle = values[START_ANGLE_ID]
     end_angle = values[END_ANGLE_ID] if angle_mode == "end" else start_angle + values[ROTATION_ID]
-    start_height = values[START_HEIGHT_ID]
+    start_height = _point_height(height_axis, height_point) if height_mode == "point" else values[START_HEIGHT_ID]
     end_height = values[END_HEIGHT_ID] if height_mode == "end" else start_height + values[AXIAL_DISTANCE_ID]
     diameter = values[DIAMETER_ID]
     exponent = values[HEIGHT_EXPONENT_ID] if height_mode == "power" else 1.0
@@ -625,15 +1025,18 @@ def _refresh_helix(spline: adsk.fusion.SketchFixedSpline, metadata: dict[str, ob
     axis = _axis_by_token(axis_token) if isinstance(axis_token, str) else None
     if not axis:
         return
+    if pending_edits is not None:
+        pending_edits.append(spline.entityToken)
+        return
     origin, direction = _axis_line(axis)
     points = _helix_points(spline.parentSketch, origin, direction, diameter / 2,
                            start_angle, end_angle, start_height, end_height, exponent,
                            power_origin, power_rotation)
-    nurbs = _helix_nurbs(spline.parentSketch, points)
-    if not spline.replaceGeometry(nurbs):
-        raise RuntimeError("Fusion could not refresh the fixed helix geometry.")
+    nurbs = _curve_for_metadata(spline.parentSketch, points, metadata)
     metadata["values"] = values
-    spline.attributes.add(ATTRIBUTE_GROUP, ATTRIBUTE_NAME, json.dumps(metadata, separators=(",", ":"), sort_keys=True))
+    if height_mode == "point":
+        metadata["heightPointSignature"] = height_signature
+    return _Update(spline, nurbs, metadata)
 
 
 def _initial_value(
@@ -752,14 +1155,16 @@ def _configure_command(
 
     angle_end_mode = bool(metadata and metadata.get("angleMode") == "end")
     angle_points_mode = bool(metadata and metadata.get("angleMode") == "points")
+    angle_point_rotation_mode = bool(metadata and metadata.get("angleMode") == "pointRotation")
     angle_mode = inputs.addDropDownCommandInput(
         ANGLE_MODE_ID,
         "Angle definition",
         adsk.core.DropDownStyles.TextListDropDownStyle,
     )
     angle_mode.listItems.add(ANGLE_END_ITEM, angle_end_mode)
-    angle_mode.listItems.add(ANGLE_ROTATION_ITEM, not angle_end_mode and not angle_points_mode)
+    angle_mode.listItems.add(ANGLE_ROTATION_ITEM, not angle_end_mode and not angle_points_mode and not angle_point_rotation_mode)
     angle_mode.listItems.add(ANGLE_POINTS_ITEM, angle_points_mode)
+    angle_mode.listItems.add(ANGLE_POINT_ROTATION_ITEM, angle_point_rotation_mode)
 
     for point_id, label in ((START_POINT_ID, "Start point"), (END_POINT_ID, "End point")):
         point_input = inputs.addSelectionInput(point_id, label, "Select a point")
@@ -767,7 +1172,9 @@ def _configure_command(
             point_input.addSelectionFilter(selection_filter)
         point_input.setSelectionLimits(0, 1)
     inputs.addTextBoxCommandInput(POINT_ERROR_ID, "", "", 2, True)
-
+    preview_error = inputs.addTextBoxCommandInput(PREVIEW_ERROR_ID, "Preview error (select to copy)", "", 4, False)
+    preview_error.tooltip = "Select the error text and copy it with your usual keyboard shortcut."
+    preview_error.isVisible = False
     start_angle = inputs.addValueInput(
         START_ANGLE_ID,
         "Start angle",
@@ -792,14 +1199,23 @@ def _configure_command(
     )
 
     height_end_mode = bool(metadata and metadata.get("heightMode") == "end")
+    height_point_mode = bool(metadata and metadata.get("heightMode") == "point")
     height_mode = inputs.addDropDownCommandInput(
         HEIGHT_MODE_ID,
         "Axial definition",
         adsk.core.DropDownStyles.TextListDropDownStyle,
     )
     height_mode.listItems.add(HEIGHT_END_ITEM, height_end_mode)
-    height_mode.listItems.add(HEIGHT_DISTANCE_ITEM, not height_end_mode and not (metadata and metadata.get("heightMode") == "power"))
+    height_mode.listItems.add(HEIGHT_DISTANCE_ITEM, not height_end_mode and not height_point_mode and not (metadata and metadata.get("heightMode") == "power"))
     height_mode.listItems.add(HEIGHT_POWER_ITEM, bool(metadata and metadata.get("heightMode") == "power"))
+    height_mode.listItems.add(HEIGHT_POINT_ITEM, height_point_mode)
+
+    height_point = inputs.addSelectionInput(HEIGHT_POINT_ID, "Axial start point", "Select a point for the starting height")
+    for selection_filter in ("SketchPoints", "Vertices", "ConstructionPoints"):
+        height_point.addSelectionFilter(selection_filter)
+    height_point.setSelectionLimits(0, 1)
+    height_point.tooltip = "Only the point's position along the axis is used."
+
 
     inputs.addValueInput(
         START_HEIGHT_ID,
@@ -865,6 +1281,12 @@ def _configure_command(
     _sync_mode_visibility(inputs)
     _sync_axis_dependent_inputs(inputs)
 
+    global _command_active
+    _command_active = True
+    destroy = _CommandDestroyHandler()
+    command.destroy.add(destroy)
+    _handlers.append(destroy)
+
     input_changed = _InputChangedHandler()
     command.inputChanged.add(input_changed)
     _handlers.append(input_changed)
@@ -886,6 +1308,12 @@ def _configure_command(
         activate = _ActivateAxisHandler(axis_token if isinstance(axis_token, str) else "", metadata)
         command.activate.add(activate)
         _handlers.append(activate)
+
+
+class _CommandDestroyHandler(adsk.core.CommandEventHandler):
+    def notify(self, args: adsk.core.CommandEventArgs) -> None:
+        global _command_active
+        _command_active = False
 
 
 class _CreateCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
@@ -932,7 +1360,7 @@ class _ActivateAxisHandler(adsk.core.CommandEventHandler):
             if axis:
                 axis_input.addSelection(axis)
         _sync_axis_dependent_inputs(args.command.commandInputs)
-        for input_id, key in ((START_POINT_ID, "startPointToken"), (END_POINT_ID, "endPointToken")):
+        for input_id, key in ((START_POINT_ID, "startPointToken"), (END_POINT_ID, "endPointToken"), (HEIGHT_POINT_ID, "heightPointToken")):
             selection = adsk.core.SelectionCommandInput.cast(args.command.commandInputs.itemById(input_id))
             token = self._metadata.get(key, "")
             point = _point_by_token(token) if isinstance(token, str) and token else None
@@ -959,9 +1387,10 @@ class _ValidateInputsHandler(adsk.core.ValidateInputsEventHandler):
         try:
             inputs = args.inputs
             error_input = adsk.core.TextBoxCommandInput.cast(inputs.itemById(POINT_ERROR_ID))
-            error_input.text = ""
             axis_input = adsk.core.SelectionCommandInput.cast(inputs.itemById(AXIS_ID))
             if axis_input.selectionCount != 1:
+                if error_input.text:
+                    error_input.text = ""
                 args.areInputsValid = False
                 return
 
@@ -969,6 +1398,8 @@ class _ValidateInputsHandler(adsk.core.ValidateInputsEventHandler):
             existing = _fixed_spline_by_token(self._edit_token) if self._edit_token else None
             sketch = existing.parentSketch if existing else _active_sketch()
             start_angle, end_angle, start_height, end_height, diameter, exponent, power_origin, power_rotation = _resolved_values(inputs, sketch)
+            if error_input.text:
+                error_input.text = ""
             if diameter <= GEOMETRY_TOLERANCE or not math.isfinite(exponent) or exponent <= 0:
                 args.areInputsValid = False
                 return
@@ -992,8 +1423,11 @@ class _ValidateInputsHandler(adsk.core.ValidateInputsEventHandler):
                 return
             args.areInputsValid = True
         except Exception as exc:
-            if _selected_item(adsk.core.DropDownCommandInput.cast(args.inputs.itemById(ANGLE_MODE_ID))) == ANGLE_POINTS_ITEM:
-                adsk.core.TextBoxCommandInput.cast(args.inputs.itemById(POINT_ERROR_ID)).text = str(exc)
+            if (_selected_item(adsk.core.DropDownCommandInput.cast(args.inputs.itemById(ANGLE_MODE_ID))) in (ANGLE_POINTS_ITEM, ANGLE_POINT_ROTATION_ITEM)
+                    or _selected_item(adsk.core.DropDownCommandInput.cast(args.inputs.itemById(HEIGHT_MODE_ID))) == HEIGHT_POINT_ITEM):
+                error_input = adsk.core.TextBoxCommandInput.cast(args.inputs.itemById(POINT_ERROR_ID))
+                if error_input.text != str(exc):
+                    error_input.text = str(exc)
             args.areInputsValid = False
 
 
@@ -1003,15 +1437,26 @@ class _ExecutePreviewHandler(adsk.core.CommandEventHandler):
         self._edit_token = edit_token
 
     def notify(self, args: adsk.core.CommandEventArgs) -> None:
+        inputs = args.command.commandInputs
+        error = adsk.core.TextBoxCommandInput.cast(inputs.itemById(PREVIEW_ERROR_ID))
         try:
-            _create_or_update_helix(args.command.commandInputs, self._edit_token)
-            # The preview is the complete final geometry. Fusion can commit its
-            # transaction directly when OK is clicked instead of creating it twice.
+            _create_or_update_helix(inputs, self._edit_token)
+            if error.isVisible:
+                error.isVisible = False
+            if error.text:
+                error.text = ""
+            # Fusion can commit the successful preview transaction directly.
             args.isValidResult = True
-        except Exception:
-            # Invalid or incomplete inputs simply suppress the preview. Fusion
-            # automatically rolls back the preceding preview transaction.
+        except Exception as exc:
             args.isValidResult = False
+            message = f"Helix preview failed: {exc}"
+            if error.text != message:
+                error.text = message
+                adsk.core.Application.get().log(
+                    "FusionHelixSketchGenerator preview failed:\n" + traceback.format_exc()
+                )
+            if not error.isVisible:
+                error.isVisible = True
 
 
 class _ExecuteHandler(adsk.core.CommandEventHandler):
@@ -1061,14 +1506,120 @@ class _MarkingMenuHandler(adsk.core.MarkingMenuEventHandler):
                 )
 
 
+def _refresh_paused(design):
+    # A failed transaction leaves all its old signatures in place. Command
+    # termination (including Select) must not restart that failed transaction.
+    _paused_designs[:] = [item for item in _paused_designs if item.isValid]
+    return design in _paused_designs
+
+
+def _queue_refresh() -> None:
+    """Schedule the refresh after Fusion has finished processing a command."""
+    global _refresh_pending
+    if _refresh_pending or _command_active or not _refresh_event:
+        return
+    _refresh_pending = True
+    try:
+        if not adsk.core.Application.get().fireCustomEvent(REFRESH_EVENT_ID):
+            _refresh_pending = False
+    except Exception:
+        _refresh_pending = False
+        raise
+
+
 class _CommandTerminatedHandler(adsk.core.ApplicationCommandEventHandler):
     def notify(self, args: adsk.core.ApplicationCommandEventArgs) -> None:
+        if _refreshing or _command_active or args.commandId in (CREATE_COMMAND_ID, EDIT_COMMAND_ID, REFRESH_COMMAND_ID):
+            return
+        try:
+            if _paused_designs:
+                design = _active_design()
+                if design and _refresh_paused(design):
+                    if args.commandId != "FusionComputeAllCommand":
+                        return
+                    _paused_designs.remove(design)
+            _queue_refresh()
+        except Exception:
+            adsk.core.Application.get().log(
+                "FusionHelixSketchGenerator could not schedule refresh:\n" + traceback.format_exc()
+            )
+
+
+class _RefreshExecuteHandler(adsk.core.CommandEventHandler):
+    def __init__(self):
+        super().__init__()
+        self.pending = None
+
+    def notify(self, args):
         global _refreshing
-        if _refreshing or args.commandId in (CREATE_COMMAND_ID, EDIT_COMMAND_ID):
+        pending, self.pending = self.pending, None
+        if not pending:
+            return
+        design, tokens = pending
+        if design != _active_design():
+            return
+        _refreshing = True
+        try:
+            groups = []
+            for token in tokens:
+                spline = _fixed_spline_by_token(token)
+                data = _load_metadata(spline) if spline else None
+                if not data:
+                    continue
+                update = _prepare_refresh(spline, data, design)
+                if update:
+                    for group in groups:
+                        if group[0].spline.parentSketch == spline.parentSketch:
+                            group.append(update)
+                            break
+                    else:
+                        groups.append([update])
+            for group in groups:
+                _apply_updates(design, group)
+        except Exception as exc:
+            # Latch before Fusion rolls the command back or fires more events.
+            if design not in _paused_designs:
+                _paused_designs.append(design)
+            args.executeFailed = True
+            args.executeFailedMessage = (
+                "Automatic helix refresh paused for this design. Resolve the sketch "
+                "error, then run Compute All or restart the add-in to retry.\n"
+                f"Could not refresh linked helices: {exc}"
+            )
+            adsk.core.Application.get().log(traceback.format_exc())
+        finally:
+            _refreshing = False
+
+
+class _RefreshCreatedHandler(adsk.core.CommandCreatedEventHandler):
+    def __init__(self, execute):
+        super().__init__()
+        self.execute = execute
+
+    def notify(self, args):
+        # No command inputs: Fusion immediately executes without a dialog.
+        args.command.execute.add(self.execute)
+
+
+class _RefreshHandler(adsk.core.CustomEventHandler):
+    def __init__(self, execute):
+        super().__init__()
+        self.execute = execute
+
+    def notify(self, args: adsk.core.CustomEventArgs) -> None:
+        global _refreshing, _refresh_pending
+        _refresh_pending = False
+        ui = _ui()
+        # Never interrupt another command or change its transaction. A later
+        # command termination will schedule another check.
+        if _refreshing or _command_active or not ui or ui.activeCommand != "SelectCommand":
             return
         design = _active_design()
         if not design:
             return
+        if _refresh_paused(design) or self.execute.pending is not None:
+            return
+        pending_edits = []
         _refreshing = True
         try:
             for attribute in design.findAttributes(ATTRIBUTE_GROUP, ATTRIBUTE_NAME):
@@ -1078,17 +1629,26 @@ class _CommandTerminatedHandler(adsk.core.ApplicationCommandEventHandler):
                 metadata = _load_metadata(spline)
                 if metadata:
                     try:
-                        _refresh_helix(spline, metadata, design)
+                        _prepare_refresh(spline, metadata, design, pending_edits)
                     except Exception:
                         adsk.core.Application.get().log(
                             "FusionHelixSketchGenerator refresh failed:\n" + traceback.format_exc()
                         )
+            if pending_edits:
+                definition = ui.commandDefinitions.itemById(REFRESH_COMMAND_ID)
+                self.execute.pending = (design, pending_edits)
+                try:
+                    if not definition.execute():
+                        self.execute.pending = None
+                except Exception:
+                    self.execute.pending = None
+                    raise
         finally:
             _refreshing = False
 
 
 def run(context: object) -> None:
-    global _marking_menu_handler
+    global _marking_menu_handler, _refresh_event
     ui = _ui()
     if not ui:
         return
@@ -1131,9 +1691,26 @@ def run(context: object) -> None:
         ui.markingMenuDisplaying.add(_marking_menu_handler)
         _handlers.append(_marking_menu_handler)
 
+        app = adsk.core.Application.get()
+        _refresh_event = app.registerCustomEvent(REFRESH_EVENT_ID)
+        if not _refresh_event:
+            raise RuntimeError("Fusion could not register the helix refresh event.")
+        refresh_definition = ui.commandDefinitions.itemById(REFRESH_COMMAND_ID)
+        if not refresh_definition:
+            refresh_definition = ui.commandDefinitions.addButtonDefinition(
+                REFRESH_COMMAND_ID, "Refresh Helices", "Update point-driven helix geometry.")
+        refresh_execute = _RefreshExecuteHandler()
+        refresh_created = _RefreshCreatedHandler(refresh_execute)
+        refresh_definition.commandCreated.add(refresh_created)
+        _handlers.extend((refresh_created, refresh_execute))
+        deferred_handler = _RefreshHandler(refresh_execute)
+        _refresh_event.add(deferred_handler)
+        _handlers.append(deferred_handler)
+
         refresh_handler = _CommandTerminatedHandler()
         ui.commandTerminated.add(refresh_handler)
         _handlers.append(refresh_handler)
+        _queue_refresh()
 
     except Exception:
         ui.messageBox(
@@ -1142,7 +1719,7 @@ def run(context: object) -> None:
 
 
 def stop(context: object) -> None:
-    global _marking_menu_handler, _pending_edit_token
+    global _marking_menu_handler, _pending_edit_token, _refresh_event, _refresh_pending, _command_active
     ui = _ui()
     if not ui:
         return
@@ -1161,7 +1738,15 @@ def stop(context: object) -> None:
             if isinstance(handler, _CommandTerminatedHandler):
                 ui.commandTerminated.remove(handler)
 
-        for command_id in (CREATE_COMMAND_ID, EDIT_COMMAND_ID):
+        if _refresh_event:
+            for handler in _handlers:
+                if isinstance(handler, _RefreshHandler):
+                    _refresh_event.remove(handler)
+            adsk.core.Application.get().unregisterCustomEvent(REFRESH_EVENT_ID)
+            _refresh_event = None
+            _refresh_pending = False
+
+        for command_id in (CREATE_COMMAND_ID, EDIT_COMMAND_ID, REFRESH_COMMAND_ID):
             command_definition = ui.commandDefinitions.itemById(command_id)
             if command_definition:
                 command_definition.deleteMe()
@@ -1172,4 +1757,6 @@ def stop(context: object) -> None:
     finally:
         _marking_menu_handler = None
         _pending_edit_token = ""
+        _command_active = False
+        _paused_designs.clear()
         _handlers.clear()

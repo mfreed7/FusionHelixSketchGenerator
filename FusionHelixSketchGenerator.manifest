@@ -6,7 +6,7 @@
   "description": {
     "": "FusionHelixSketchGenerator creates and edits helices as locked 3D sketch splines."
   },
-  "version": "2.0.6",
+  "version": "2.0.9",
   "runOnStartup": false,
   "supportedOS": "windows|mac",
   "editEnabled": true
