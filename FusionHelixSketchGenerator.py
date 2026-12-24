@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
-import math
-import traceback
 import tempfile
 from pathlib import Path
+import math
+import traceback
 from typing import NamedTuple, Callable
 
 import adsk.core
@@ -86,6 +87,7 @@ _refreshing = False
 _command_active = False
 _refresh_event = None
 _refresh_pending = False
+_inventory_requested = False
 _paused_designs = []
 
 
@@ -542,7 +544,8 @@ def _helix_nurbs(
             raise RuntimeError("Fusion could not extract the helix curve geometry.")
         return nurbs
     finally:
-        fitted.deleteMe()
+        if not fitted.deleteMe():
+            raise RuntimeError("Fusion could not remove the temporary interpolation spline.")
 
 
 
@@ -642,89 +645,6 @@ def _verify_update(spline, target):
         raise _EndpointMismatch("Fusion left the helix endpoints out of position.")
 
 
-def _solver_snapshot(spline, target):
-    """Capture sketch-space evidence before Fusion attempts a solve."""
-    def xyz(point):
-        return [round(10 * value, 8) for value in (point.x, point.y, point.z)]
-
-    def describe(entity):
-        info = {"type": entity.objectType.split("::")[-1]}
-        for name in ("isFixed", "isReference", "isFullyConstrained"):
-            try:
-                info[name] = getattr(entity, name)
-            except Exception:
-                pass
-        for name in ("geometricConstraints", "sketchDimensions"):
-            try:
-                items = getattr(entity, name)
-                info[name] = [item.objectType.split("::")[-1] for item in items]
-            except Exception as exc:
-                info[name] = str(exc)
-        return info
-
-    result = {}
-    try:
-        ok, start, end = target.evaluator.getEndPoints()
-        if not ok:
-            return {"error": "Cannot evaluate target endpoints"}
-        result["target_mm"] = [xyz(start), xyz(end)]
-        result["spline"] = describe(spline)
-        result["control_points"] = [spline.geometry.controlPointCount, target.controlPointCount]
-        for key, point, destination in (("start", spline.startSketchPoint, start),
-                                        ("end", spline.endSketchPoint, end)):
-            info = result[key] = describe(point)
-            info["old_mm"] = xyz(point.geometry)
-            info["move_mm"] = round(10 * destination.distanceTo(point.geometry), 8)
-            info["coincident_with"] = []
-            for constraint in point.geometricConstraints:
-                coincidence = adsk.fusion.CoincidentConstraint.cast(constraint)
-                if not coincidence:
-                    continue
-                other = coincidence.entity if coincidence.point == point else coincidence.point
-                link = describe(other)
-                info["coincident_with"].append(link)
-                peer = adsk.fusion.SketchPoint.cast(other)
-                if peer:
-                    link["position_mm"] = xyz(peer.geometry)
-                    link["target_gap_mm"] = round(10 * destination.distanceTo(peer.geometry), 8)
-                    link["connected"] = [describe(item) for item in peer.connectedEntities]
-                else:
-                    for side in ("startSketchPoint", "endSketchPoint"):
-                        endpoint = getattr(other, side, None)
-                        if endpoint:
-                            link[side] = xyz(endpoint.geometry)
-                            link[side + "_gap_mm"] = round(10 * destination.distanceTo(endpoint.geometry), 8)
-            info["connected"] = []
-            for entity in point.connectedEntities:
-                if entity == spline:
-                    continue
-                other = describe(entity)
-                info["connected"].append(other)
-                line = adsk.fusion.SketchLine.cast(entity)
-                if line:
-                    far = line.endSketchPoint if line.startSketchPoint == point else line.startSketchPoint
-                    other["far_mm"] = xyz(far.geometry)
-                    other["far_fixed"] = far.isFullyConstrained
-                    other["length_mm"] = round(10 * point.geometry.distanceTo(far.geometry), 8)
-                    other["target_gap_mm"] = round(10 * destination.distanceTo(far.geometry), 8)
-    except Exception as exc:
-        result["inspection_error"] = str(exc)
-    return result
-
-
-def _record_solve(snapshot, outcome):
-    # Bound diagnostics to the most recent edits. Never let logging affect a solve.
-    try:
-        path = Path(tempfile.gettempdir()) / "FusionHelixSketchGenerator-solves.jsonl"
-        if path.is_symlink():
-            return
-        mode = "w" if path.exists() and path.stat().st_size > 500000 else "a"
-        with path.open(mode, encoding="utf-8") as log:
-            log.write(json.dumps(dict(snapshot, outcome=outcome)) + "\n")
-    except Exception:
-        pass
-
-
 def _axial_extension(sketch, origin, direction, start_angle, end_angle, start_height, end_height, diameter):
     # Fusion uses cm. Extend 0.5 mm in the direction of travel.
     extended = end_height + math.copysign(0.05, end_height - start_height)
@@ -733,32 +653,19 @@ def _axial_extension(sketch, origin, direction, start_angle, end_angle, start_he
 
 
 def _edit_helix_geometry(spline, target, axial_retry=None):
-    snapshot = _solver_snapshot(spline, target)
     try:
-        try:
-            _replace_helix(spline, target)
-        except _ReplacementError as exc:
-            if axial_retry is None or "VCS_SKETCH_SOLVING_FAILED" not in str(exc):
-                raise
-            # Only in an edit transaction. Keep the same rotation, radius and
-            # start point while moving the constrained end axially first.
-            snapshot["direct_error"] = str(exc)
-            snapshot["stage"] = "axial extension"
-            intermediate = axial_retry()
-            if not spline.replaceGeometry(intermediate):
-                raise _ReplacementError("Fusion refused the axial extension.")
-            _verify_update(spline, intermediate)
-            snapshot["after_extension"] = _solver_snapshot(spline, target)
-            snapshot["stage"] = "exact target"
-            if not spline.replaceGeometry(target):
-                raise _ReplacementError("Fusion refused the requested axial distance.")
-        _verify_update(spline, target)
-        if snapshot.get("end", {}).get("coincident_with"):
-            snapshot["after_update"] = _solver_snapshot(spline, target)
-    except Exception as exc:
-        _record_solve(snapshot, str(exc))
-        raise
-    _record_solve(snapshot, "verified")
+        _replace_helix(spline, target)
+    except _ReplacementError as exc:
+        if axial_retry is None or "VCS_SKETCH_SOLVING_FAILED" not in str(exc):
+            raise
+        # Move the constrained end axially first, then require the exact target.
+        intermediate = axial_retry()
+        if not spline.replaceGeometry(intermediate):
+            raise _ReplacementError("Fusion refused the axial extension.")
+        _verify_update(spline, intermediate)
+        if not spline.replaceGeometry(target):
+            raise _ReplacementError("Fusion refused the requested axial distance.")
+    _verify_update(spline, target)
 
 
 def _create_or_update_helix(
@@ -867,12 +774,14 @@ def _solve_group(sketch, updates, extend=False):
         _verify_update(spline, curve)
 
 
-def _apply_updates(design, updates):
+def _apply_updates(design, updates, *, positioned=False):
     """All targets in this sketch are prepared before any spline is replaced."""
     if not updates:
         return
     first = updates[0]
     sketch = first.spline.parentSketch
+    if any(u.spline.parentSketch != sketch for u in updates):
+        raise _ReplacementError("A helix resolved to a different sketch during refresh.")
     if len(updates) == 1:
         _edit_helix_geometry(first.spline, first.target, first.retry)
     else:
@@ -881,7 +790,7 @@ def _apply_updates(design, updates):
         # With downstream features Fusion requires the timeline immediately
         # after the sketch while deferred edits are made.
         marker = None
-        if sketch != _active_sketch() and sketch.timelineObject:
+        if not positioned and sketch != _active_sketch() and sketch.timelineObject:
             timeline = design.timeline
             marker = timeline.markerPosition
             if not sketch.timelineObject.rollTo(False):
@@ -906,6 +815,34 @@ def _apply_updates(design, updates):
             raise RuntimeError("Fusion could not save the refreshed helix parameters.")
 
 
+class _InvalidExpression(ValueError):
+    pass
+
+
+def _evaluate(units, expressions, key, unit):
+    expression = expressions.get(key)
+    if isinstance(expression, str) and units.isValidExpression(expression, unit):
+        value = units.evaluateExpression(expression, unit)
+        if math.isfinite(value):
+            return value
+    raise _InvalidExpression(f"Cannot resolve {key} = {expression!r}. Check the referenced parameters.")
+
+
+def _matches_fit_points(spline, points):
+    """Check the original interpolation sites without creating temporary sketch entities."""
+    if not _matches_endpoints(spline, points.item(0), points.item(points.count - 1)):
+        return False
+    interior = [points.item(i) for i in range(1, points.count - 1)]
+    evaluator = spline.geometry.evaluator
+    ok, parameters = evaluator.getParametersAtPoints(interior)
+    if not ok or len(parameters) != len(interior):
+        raise _ReplacementError("Could not locate helix fit points on the spline.")
+    ok, actual = evaluator.getPointsAtParameters(parameters)
+    if not ok or len(actual) != len(interior):
+        raise _ReplacementError("Could not evaluate the helix spline.")
+    return all(p.isEqualTo(q) for p, q in zip(interior, actual))
+
+
 def _prepare_refresh(spline, metadata, design, pending_edits=None):
     """The idle check collects tokens only. Build curves inside the command."""
     metadata = dict(metadata)
@@ -924,33 +861,23 @@ def _prepare_refresh(spline, metadata, design, pending_edits=None):
             if not isinstance(expressions, dict):
                 return
             for input_id, unit in ((ROTATION_ID, "deg"), (AXIAL_DISTANCE_ID, design.unitsManager.defaultLengthUnits)):
-                expression = expressions.get(input_id)
-                if not isinstance(expression, str) or not design.unitsManager.isValidExpression(expression, unit):
-                    return
-                values[input_id] = design.unitsManager.evaluateExpression(expression, unit)
-        if signature == metadata.get("pointSignature") and (not point_rotation or all(
+                values[input_id] = _evaluate(design.unitsManager, expressions, input_id, unit)
+        unchanged = signature == metadata.get("pointSignature") and (not point_rotation or all(
             isinstance(old_values.get(i), (int, float)) and math.isclose(values[i], old_values[i], rel_tol=1e-10, abs_tol=1e-10)
             for i in (ROTATION_ID, AXIAL_DISTANCE_ID)
-        )):
-            sketch = spline.parentSketch
-            if _matches_endpoints(spline, sketch.modelToSketchSpace(_point_geometry(start)),
-                                  sketch.modelToSketchSpace(_point_geometry(end)) if end else None):
-                return
-        if pending_edits is not None:
-            # The idle callback is not a transaction. Re-resolve the inputs in
-            # execute so a failed second step can never commit an extension.
-            pending_edits.append(spline.entityToken)
+        ))
+        resolved = (_point_rotation_values(spline.parentSketch, axis, start, values[ROTATION_ID], values[AXIAL_DISTANCE_ID])
+                    if point_rotation else _point_values(spline.parentSketch, axis, start, end))
+        if abs(resolved[1] - resolved[0]) <= GEOMETRY_TOLERANCE and abs(resolved[3] - resolved[2]) <= GEOMETRY_TOLERANCE:
+            raise ValueError("The helix start and end cannot be the same point.")
+        origin, direction = _axis_line(axis)
+        points = _helix_points(spline.parentSketch, origin, direction, resolved[4] / 2,
+                               resolved[0], resolved[1], resolved[2], resolved[3],
+                               end_radius=None if point_rotation else _point_radius(axis, end))
+        if unchanged and _matches_endpoints(spline, points.item(0), points.item(points.count - 1)):
             return
-        try:
-            resolved = (_point_rotation_values(spline.parentSketch, axis, start, values[ROTATION_ID], values[AXIAL_DISTANCE_ID])
-                        if point_rotation else _point_values(spline.parentSketch, axis, start, end))
-            if abs(resolved[1] - resolved[0]) <= GEOMETRY_TOLERANCE and abs(resolved[3] - resolved[2]) <= GEOMETRY_TOLERANCE:
-                return
-            origin, direction = _axis_line(axis)
-            points = _helix_points(spline.parentSketch, origin, direction, resolved[4] / 2,
-                                   resolved[0], resolved[1], resolved[2], resolved[3],
-                                   end_radius=None if point_rotation else _point_radius(axis, end))
-        except ValueError:
+        if pending_edits is not None:
+            pending_edits.append(spline.entityToken)
             return
         target = _curve_for_metadata(spline.parentSketch, points, metadata)
         metadata["pointSignature"] = signature
@@ -989,16 +916,12 @@ def _prepare_refresh(spline, metadata, design, pending_edits=None):
     units = design.unitsManager
     values = dict(old_values)
     for input_id in active_ids:
-        expression = expressions.get(input_id)
         unit = "deg" if input_id in (START_ANGLE_ID, END_ANGLE_ID, ROTATION_ID, POWER_ORIGIN_ID, POWER_ROTATION_ID, POWER_END_ID) else "" if input_id == HEIGHT_EXPONENT_ID else units.defaultLengthUnits
-        if not isinstance(expression, str) or not units.isValidExpression(expression, unit):
-            return
-        values[input_id] = units.evaluateExpression(expression, unit)
-    if (height_mode != "point" or height_signature == metadata.get("heightPointSignature")) and all(
+        values[input_id] = _evaluate(units, expressions, input_id, unit)
+    unchanged = (height_mode != "point" or height_signature == metadata.get("heightPointSignature")) and all(
            isinstance(old_values.get(input_id), (int, float)) and
            math.isclose(values[input_id], old_values[input_id], rel_tol=1e-10, abs_tol=1e-10)
-           for input_id in active_ids):
-        return
+           for input_id in active_ids)
     start_angle = values[START_ANGLE_ID]
     end_angle = values[END_ANGLE_ID] if angle_mode == "end" else start_angle + values[ROTATION_ID]
     start_height = _point_height(height_axis, height_point) if height_mode == "point" else values[START_HEIGHT_ID]
@@ -1025,13 +948,15 @@ def _prepare_refresh(spline, metadata, design, pending_edits=None):
     axis = _axis_by_token(axis_token) if isinstance(axis_token, str) else None
     if not axis:
         return
-    if pending_edits is not None:
-        pending_edits.append(spline.entityToken)
-        return
     origin, direction = _axis_line(axis)
     points = _helix_points(spline.parentSketch, origin, direction, diameter / 2,
                            start_angle, end_angle, start_height, end_height, exponent,
                            power_origin, power_rotation)
+    if unchanged and _matches_fit_points(spline, points):
+        return
+    if pending_edits is not None:
+        pending_edits.append(spline.entityToken)
+        return
     nurbs = _curve_for_metadata(spline.parentSketch, points, metadata)
     metadata["values"] = values
     if height_mode == "point":
@@ -1055,6 +980,10 @@ def _initial_value(
             and design.unitsManager.isValidExpression(expression, unit_type)
         ):
             return adsk.core.ValueInput.createByString(expression)
+        if expression:
+            raise _InvalidExpression(
+                f"Cannot resolve {input_id} = {expression!r}. Restore the referenced "
+                "parameter before editing. The saved expression has been preserved.")
 
         values = metadata.get("values", {})
         value = values.get(input_id) if isinstance(values, dict) else None
@@ -1314,6 +1243,7 @@ class _CommandDestroyHandler(adsk.core.CommandEventHandler):
     def notify(self, args: adsk.core.CommandEventArgs) -> None:
         global _command_active
         _command_active = False
+        _queue_refresh()
 
 
 class _CreateCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
@@ -1339,6 +1269,8 @@ class _EditCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             if not metadata:
                 raise RuntimeError("The selected curve does not contain editable helix data.")
             _configure_command(args.command, metadata, edit_token)
+        except _InvalidExpression as exc:
+            _ui().messageBox(str(exc))
         except Exception:
             ui = _ui()
             if ui:
@@ -1532,6 +1464,9 @@ class _CommandTerminatedHandler(adsk.core.ApplicationCommandEventHandler):
         if _refreshing or _command_active or args.commandId in (CREATE_COMMAND_ID, EDIT_COMMAND_ID, REFRESH_COMMAND_ID):
             return
         try:
+            if args.commandId == "FusionComputeAllCommand":
+                global _inventory_requested
+                _inventory_requested = True
             if _paused_designs:
                 design = _active_design()
                 if design and _refresh_paused(design):
@@ -1543,6 +1478,190 @@ class _CommandTerminatedHandler(adsk.core.ApplicationCommandEventHandler):
             adsk.core.Application.get().log(
                 "FusionHelixSketchGenerator could not schedule refresh:\n" + traceback.format_exc()
             )
+
+
+def _pending_tokens(design):
+    tokens = []
+    for attribute in design.findAttributes(ATTRIBUTE_GROUP, ATTRIBUTE_NAME):
+        spline = adsk.fusion.SketchFixedSpline.cast(attribute.parent)
+        if spline:
+            data = _load_metadata(spline)
+            if data:
+                try:
+                    _prepare_refresh(spline, data, design, tokens)
+                except _InvalidExpression as exc:
+                    raise _InvalidExpression(f"{spline.parentSketch.name}: {exc}") from exc
+    return tokens
+
+
+def _refresh_log(event, **details):
+    """Record command stages locally, without recording persistent entity tokens."""
+    try:
+        path = Path(tempfile.gettempdir()) / "FusionHelixSketchGenerator-refresh.jsonl"
+        if path.is_symlink():
+            return
+        mode = "w" if path.exists() and path.stat().st_size > 1_000_000 else "a"
+        with path.open(mode, encoding="utf-8") as log:
+            log.write(json.dumps(dict(details, event=event, utc=datetime.now(timezone.utc).isoformat())) + "\n")
+    except Exception:
+        pass
+
+
+def _trace_inventory(event, design):
+    """Read-only snapshot, including unchanged point references and nearby non-helix curves."""
+    try:
+        seen = []
+        for attribute in design.findAttributes(ATTRIBUTE_GROUP, ATTRIBUTE_NAME):
+            spline = adsk.fusion.SketchFixedSpline.cast(attribute.parent)
+            if not spline:
+                continue
+            sketch = spline.parentSketch
+            if sketch in seen:
+                continue
+            seen.append(sketch)
+            curves = sketch.sketchCurves
+            members = []
+            for curve in curves.sketchFixedSplines:
+                data = _load_metadata(curve) or {}
+                item = {"mode": data.get("angleMode"), "linked": curve.isLinked,
+                        "reference": curve.isReference}
+                ok, start, end = curve.geometry.evaluator.getEndPoints()
+                if ok:
+                    item["actualMM"] = [[round(v * 10, 5) for v in p.asArray()] for p in (start, end)]
+                for key in ("startPointToken", "endPointToken", "heightPointToken"):
+                    if data.get(key):
+                        point = _point_by_token(data[key])
+                        if point:
+                            local = sketch.modelToSketchSpace(_point_geometry(point))
+                            item[key[:-5]] = dict(mm=[round(v * 10, 5) for v in local.asArray()],
+                                                 reference=getattr(point, "isReference", None))
+                        else:
+                            item[key[:-5]] = "unresolved"
+                members.append(item)
+            _refresh_log(event, sketch=sketch.name, total=curves.count,
+                         fitted=curves.sketchFittedSplines.count, fixed=members)
+    except Exception as exc:
+        _refresh_log("inventory_failed", error=str(exc))
+
+
+def _trace_group(sketch, updates, stage):
+    try:
+        curves = sketch.sketchCurves
+        def endpoints(curve):
+            ok, start, end = curve.evaluator.getEndPoints()
+            return [[round(v*10, 5) for v in p.asArray()] for p in (start, end)] if ok else None
+        _refresh_log(stage, sketch=sketch.name, fixed=curves.sketchFixedSplines.count,
+                     fitted=curves.sketchFittedSplines.count, total=curves.count,
+                     changes=[dict(mode=u.metadata.get("angleMode"), actual=endpoints(u.spline.geometry),
+                                   target=endpoints(u.target)) for u in updates])
+    except Exception as exc:
+        _refresh_log("inspection_failed", error=str(exc))
+
+
+def _timeline_sweep(design, groups):
+    """Do not roll through dependent lofts between the driving and driven sketches."""
+    timeline = getattr(design, "timeline", None)
+    marker = getattr(timeline, "markerPosition", None)
+    if not groups or not isinstance(marker, int) or _active_sketch() is not None:
+        return False
+    indices = [getattr(getattr(owner, "timelineObject", None), "index", -1) for owner, _ in groups]
+    if not all(0 <= index < marker for index in indices):
+        return False
+
+    # Capture timeline objects before rollback. A clean downstream sketch can
+    # become dirty only after the upstream geometry and its projections solve.
+    stages = {}
+    for attribute in design.findAttributes(ATTRIBUTE_GROUP, ATTRIBUTE_NAME):
+        spline = adsk.fusion.SketchFixedSpline.cast(attribute.parent)
+        if not spline or not _load_metadata(spline):
+            continue
+        feature = spline.parentSketch.timelineObject
+        if feature and indices[0] <= feature.index < marker:
+            stages.setdefault(feature.index, (feature, []))[1].append(spline.entityToken)
+    if any(index not in stages for index in indices):
+        raise _ReplacementError("A pending helix sketch disappeared before refresh.")
+
+    try:
+        for index, (feature, members) in sorted(stages.items()):
+            _refresh_log("position", index=index, originalMarker=marker, members=len(members))
+            if not feature.rollTo(False):
+                raise _ReplacementError(f"Could not roll to sketch at timeline index {index}.")
+            # Keep assembly context. Native sketch entities may not expose the
+            # attributes attached to their occurrence proxies.
+            for _ in range(len(members) + 1):
+                updates = []
+                for token in members:
+                    spline = _fixed_spline_by_token(token)
+                    if not spline or spline.parentSketch.timelineObject.index != index:
+                        raise _ReplacementError(f"Helix owner changed at timeline index {index}.")
+                    data = _load_metadata(spline)
+                    if not data:
+                        raise _ReplacementError(f"Helix settings unavailable at timeline index {index}.")
+                    update = _prepare_refresh(spline, data, design)
+                    if update:
+                        updates.append(update)
+                if not updates:
+                    break
+                sketch = updates[0].spline.parentSketch
+                _trace_group(sketch, updates, "before_solve")
+                _apply_updates(design, updates, positioned=True)
+                _trace_group(sketch, updates, "after_solve")
+            else:
+                raise _ReplacementError(f"Helices at timeline index {index} did not stabilize.")
+    finally:
+        if timeline.markerPosition != marker:
+            _refresh_log("restore", marker=marker)
+            timeline.markerPosition = marker
+            if timeline.markerPosition != marker:
+                raise _ReplacementError("Fusion did not restore the original timeline position.")
+    return True
+
+
+def _refresh_dependencies(design, tokens):
+    """Re-read references after each sketch solve, including newly dirty dependents."""
+    passes = 0
+    limit = None
+    while tokens:
+        groups = []
+        for token in tokens:
+            spline = _fixed_spline_by_token(token)
+            if not spline:
+                continue
+            sketch = spline.parentSketch
+            for owner, group in groups:
+                if owner == sketch:
+                    group.append(token)
+                    break
+            else:
+                groups.append((sketch, [token]))
+        def timeline_index(pair):
+            feature = getattr(pair[0], "timelineObject", None)
+            return feature.index if feature else -1
+
+        groups.sort(key=timeline_index)
+        if _timeline_sweep(design, groups):
+            groups = []
+        for owner, group in groups:
+            updates = []
+            for token in group:
+                spline = _fixed_spline_by_token(token)
+                data = _load_metadata(spline) if spline else None
+                if data:
+                    if spline.parentSketch != owner:
+                        raise _ReplacementError("Helix owner changed during refresh.")
+                    update = _prepare_refresh(spline, data, design)
+                    if update:
+                        updates.append(update)
+            if updates:
+                _trace_group(owner, updates, "before_solve")
+                _apply_updates(design, updates)
+                _trace_group(owner, updates, "after_solve")
+        passes += 1
+        tokens = _pending_tokens(design)
+        if tokens and limit is None:
+            limit = max(4, len(design.findAttributes(ATTRIBUTE_GROUP, ATTRIBUTE_NAME)) + 1)
+        if tokens and passes >= limit:
+            raise _ReplacementError("Helices did not stabilize. Check for circular references.")
 
 
 class _RefreshExecuteHandler(adsk.core.CommandEventHandler):
@@ -1560,23 +1679,12 @@ class _RefreshExecuteHandler(adsk.core.CommandEventHandler):
             return
         _refreshing = True
         try:
-            groups = []
-            for token in tokens:
-                spline = _fixed_spline_by_token(token)
-                data = _load_metadata(spline) if spline else None
-                if not data:
-                    continue
-                update = _prepare_refresh(spline, data, design)
-                if update:
-                    for group in groups:
-                        if group[0].spline.parentSketch == spline.parentSketch:
-                            group.append(update)
-                            break
-                    else:
-                        groups.append([update])
-            for group in groups:
-                _apply_updates(design, group)
+            _refresh_log("start", pending=len(tokens))
+            _refresh_dependencies(design, tokens)
+            _refresh_log("stable")
+            _trace_inventory("after_refresh", design)
         except Exception as exc:
+            _refresh_log("failure", error=traceback.format_exc())
             # Latch before Fusion rolls the command back or fires more events.
             if design not in _paused_designs:
                 _paused_designs.append(design)
@@ -1607,7 +1715,7 @@ class _RefreshHandler(adsk.core.CustomEventHandler):
         self.execute = execute
 
     def notify(self, args: adsk.core.CustomEventArgs) -> None:
-        global _refreshing, _refresh_pending
+        global _refreshing, _refresh_pending, _inventory_requested
         _refresh_pending = False
         ui = _ui()
         # Never interrupt another command or change its transaction. A later
@@ -1619,21 +1727,20 @@ class _RefreshHandler(adsk.core.CustomEventHandler):
             return
         if _refresh_paused(design) or self.execute.pending is not None:
             return
-        pending_edits = []
         _refreshing = True
         try:
-            for attribute in design.findAttributes(ATTRIBUTE_GROUP, ATTRIBUTE_NAME):
-                spline = adsk.fusion.SketchFixedSpline.cast(attribute.parent)
-                if not spline:
-                    continue
-                metadata = _load_metadata(spline)
-                if metadata:
-                    try:
-                        _prepare_refresh(spline, metadata, design, pending_edits)
-                    except Exception:
-                        adsk.core.Application.get().log(
-                            "FusionHelixSketchGenerator refresh failed:\n" + traceback.format_exc()
-                        )
+            try:
+                if _inventory_requested:
+                    _inventory_requested = False
+                    _trace_inventory("compute_all", design)
+                pending_edits = _pending_tokens(design)
+            except Exception as exc:
+                _refresh_log("scan_failure", error=traceback.format_exc())
+                _paused_designs.append(design)
+                adsk.core.Application.get().log(traceback.format_exc())
+                ui.messageBox(f"Automatic helix refresh paused. {exc}\n"
+                              "Correct the problem and run Compute All to retry.")
+                return
             if pending_edits:
                 definition = ui.commandDefinitions.itemById(REFRESH_COMMAND_ID)
                 self.execute.pending = (design, pending_edits)
@@ -1710,6 +1817,7 @@ def run(context: object) -> None:
         refresh_handler = _CommandTerminatedHandler()
         ui.commandTerminated.add(refresh_handler)
         _handlers.append(refresh_handler)
+        _refresh_log("loaded", version="2.0.11")
         _queue_refresh()
 
     except Exception:

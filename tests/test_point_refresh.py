@@ -63,16 +63,46 @@ class EndpointTests(unittest.TestCase):
         stale.isEqualTo.return_value = False
         target.evaluator.getEndPoints.return_value = True, start, end
         spline.geometry.evaluator.getEndPoints.return_value = True, stale, end
-        with patch.object(helix, "_record_solve") as record:
-            with self.assertRaises(helix._EndpointMismatch):
-                helix._edit_helix_geometry(spline, target)
-            self.assertIn("out of position", record.call_args[0][1])
+        with self.assertRaisesRegex(helix._EndpointMismatch, "out of position"):
+            helix._edit_helix_geometry(spline, target)
         spline.replaceGeometry.assert_called_once_with(target)
+
+
+class RefreshSafetyTests(unittest.TestCase):
+    def test_temporary_curve_deletion_failure_aborts_interpolation(self):
+        sketch = Mock()
+        fitted = sketch.sketchCurves.sketchFittedSplines.add.return_value
+        fitted.deleteMe.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "temporary interpolation"):
+            helix._helix_nurbs(sketch, [])
+        fitted.deleteMe.assert_called_once()
+
+    def test_trace_reports_unresolved_point_without_editing(self):
+        spline = Mock(isReference=False, isLinked=True)
+        sketch = spline.parentSketch
+        sketch.name = "Transition"
+        sketch.sketchCurves.sketchFixedSplines = [spline]
+        sketch.sketchCurves.count = 2
+        sketch.sketchCurves.sketchFittedSplines.count = 0
+        start = Mock(asArray=lambda: [14.8, 0, 0])
+        end = Mock(asArray=lambda: [12, 4, 1])
+        spline.geometry.evaluator.getEndPoints.return_value = True, start, end
+        design = Mock()
+        design.findAttributes.return_value = [types.SimpleNamespace(parent=spline)]
+        with patch.object(fusion, "SketchFixedSpline", Mock(cast=lambda s: s), create=True), \
+                patch.multiple(helix, _point_by_token=lambda t: None, _refresh_log=Mock(),
+                               _load_metadata=lambda s: {"startPointToken": "internal"}):
+            helix._trace_inventory("compute_all", design)
+            item = helix._refresh_log.call_args.kwargs["fixed"][0]
+            self.assertEqual(item["startPoint"], "unresolved")
+            self.assertEqual(item["actualMM"][0][0], 148)
+            self.assertNotIn("internal", json.dumps(item))
+            spline.replaceGeometry.assert_not_called()
 
 
 class PointRefreshTests(unittest.TestCase):
     def setUp(self):
-        for helper in ("_verify_update", "_matches_endpoints"):
+        for helper in ("_verify_update", "_matches_endpoints", "_refresh_log"):
             stub = patch.object(helix, helper, return_value=True)
             stub.start()
             self.addCleanup(stub.stop)
@@ -89,7 +119,9 @@ class PointRefreshTests(unittest.TestCase):
         helix._point_geometry = lambda point: point
         helix._axis_by_token = lambda token: self.axis
         helix._point_by_token = lambda token: self.point
-        helix._helix_nurbs = lambda sketch, points: points
+        stub = patch.object(helix, "_helix_nurbs", lambda sketch, points: points)
+        stub.start()
+        self.addCleanup(stub.stop)
         self.units = types.SimpleNamespace(defaultLengthUnits="mm",
             isValidExpression=lambda expression, unit: True,
             evaluateExpression=lambda expression, unit: float(expression))
@@ -163,6 +195,119 @@ class PointRefreshTests(unittest.TestCase):
                 self.assertAlmostEqual(v - 2 * a + getattr(left2, axis),
                                        getattr(right2, axis) - 2 * b + v)
 
+    def test_numeric_drift_checks_interior_even_when_endpoints_match(self):
+        values = dict(startAngle=0., rotation=0.2, diameter=4., startHeight=0., axialDistance=1.)
+        data = dict(axisToken="axis", angleMode="rotation", heightMode="distance",
+                    expressions={k: str(v) for k, v in values.items()}, values=values)
+        spline = Mock(parentSketch=self.sketch, entityToken="numeric")
+        evaluator = spline.geometry.evaluator
+        evaluator.getParametersAtPoints.return_value = (True, [0.33, 0.67])
+        interior = [Mock(), Mock()]
+        evaluator.getPointsAtParameters.return_value = (True, interior)
+        pending = []
+        with patch.object(Point, "isEqualTo", return_value=True, create=True) as equal:
+            helix._prepare_refresh(spline, data, self.design, pending)
+            self.assertEqual(pending, [])
+            equal.return_value = False
+            helix._prepare_refresh(spline, data, self.design, pending)
+            self.assertEqual(pending, ["numeric"])
+            self.assertIsNotNone(helix._prepare_refresh(spline, data, self.design))
+        spline.replaceGeometry.assert_not_called()
+
+    def test_unresolved_parameter_is_not_frozen_to_saved_value(self):
+        data = dict(expressions={"startAngle": "ramp_start_angle"}, values={"startAngle": 1.5})
+        self.units.isValidExpression = lambda *args: False
+        with patch.object(helix, "_active_design", return_value=self.design):
+            with self.assertRaisesRegex(helix._InvalidExpression, "ramp_start_angle"):
+                helix._initial_value(data, "startAngle", "deg", "0 deg")
+        with self.assertRaisesRegex(helix._InvalidExpression, "ramp_start_angle"):
+            helix._prepare_refresh(Spline(self.sketch), data, self.design, [])
+        self.assertEqual(data["expressions"]["startAngle"], "ramp_start_angle")
+
+    def test_dependency_order_and_newly_dirty_peer(self):
+        early, late = Mock(), Mock()
+        early.timelineObject.index, late.timelineObject.index = 2, 7
+        splines = {key: Mock(parentSketch=owner, entityToken=key)
+                   for key, owner in (("a", early), ("b", late), ("c", late))}
+        solved = []
+        def prepare(spline, data, design):
+            return (spline.entityToken, tuple(solved))
+        def apply(design, updates):
+            for key, snapshot in updates:
+                self.assertEqual(snapshot, tuple(solved))
+                solved.append(key)
+        with patch.multiple(helix, _fixed_spline_by_token=splines.get,
+                            _load_metadata=lambda s: {"schema": 1}, _prepare_refresh=prepare,
+                            _apply_updates=apply, _pending_tokens=Mock(side_effect=[["c"], []])):
+            helix._refresh_dependencies(Mock(findAttributes=Mock(return_value=list(splines))),
+                                        ["b", "a"])
+        self.assertEqual(solved, ["a", "b", "c"])
+
+    def test_sweep_updates_newly_dirty_rail_before_loft(self):
+        # Model a 40 -> 35 mm width edit. Rolling to the end between the
+        # two sketches would let the loft consume an obsolete 153 mm rail.
+        events = []
+        timeline = types.SimpleNamespace(markerPosition=18)
+        design = types.SimpleNamespace(timeline=timeline, activeEditObject=object())
+        def feature(index):
+            def roll(before):
+                self.assertFalse(before)
+                events.append(("roll", index))
+                timeline.markerPosition = index + 1
+                return True
+            return types.SimpleNamespace(index=index, rollTo=roll)
+        source = Spline(types.SimpleNamespace(timelineObject=feature(2)))
+        rail = Spline(types.SimpleNamespace(timelineObject=feature(8)))
+        source.entityToken, rail.entityToken = "drive", "rail"
+        lookup = {"drive": source, "rail": rail}
+        design.findAttributes = lambda *a: [types.SimpleNamespace(parent=s) for s in (rail, source)]
+        radii = {"drive": 153, "rail": 153}
+        def prepare(spline, data, design):
+            target = 148 if spline == source else radii["drive"]
+            if radii[spline.entityToken] != target:
+                return helix._Update(spline, target, data)
+        def apply(design, updates, positioned):
+            self.assertTrue(positioned)
+            for item in updates:
+                self.assertEqual(timeline.markerPosition, item.spline.parentSketch.timelineObject.index + 1)
+                radii[item.spline.entityToken] = item.target
+                events.append(("solve", item.spline.entityToken))
+        with patch.object(fusion, "SketchFixedSpline", Mock(cast=lambda s: s), create=True), \
+                patch.multiple(helix, _fixed_spline_by_token=lookup.get, _active_sketch=lambda: None,
+                               _load_metadata=lambda s: {"schema": 1}, _prepare_refresh=prepare,
+                               _apply_updates=apply, _pending_tokens=lambda d: []):
+            helix._refresh_dependencies(design, ["drive"])
+            self.assertEqual(events, [("roll", 2), ("solve", "drive"), ("roll", 8), ("solve", "rail")])
+            self.assertEqual(radii["rail"], 148)
+            self.assertEqual(timeline.markerPosition, 18)
+            # A token resolving into another sketch must abort and restore the marker.
+            lookup["drive"] = rail
+            with self.assertRaisesRegex(helix._ReplacementError, "owner changed"):
+                helix._timeline_sweep(design, [(source.parentSketch, ["drive"])])
+            self.assertEqual(timeline.markerPosition, 18)
+
+    def test_point_rotation_checks_far_endpoint_when_start_is_unchanged(self):
+        metadata = {"angleMode": "pointRotation", "axisToken": "axis", "startPointToken": "p",
+                    "pointSignature": helix._point_signature(self.axis, self.point),
+                    "expressions": {"rotation": str(math.pi/2), "axialDistance": "1"},
+                    "values": {"rotation": math.pi/2, "axialDistance": 1.}}
+        spline = Spline(self.sketch)
+        spline.entityToken = "rail"
+        helix._matches_endpoints.side_effect = lambda spline, start, end: end is None
+        pending = []
+        helix._prepare_refresh(spline, metadata, self.design, pending)
+        self.assertEqual(pending, ["rail"])
+        end = helix._matches_endpoints.call_args.args[2]
+        self.assertAlmostEqual(end.y, 2)
+        self.assertAlmostEqual(end.z, 2)
+
+    def test_nonconverging_refresh_is_bounded(self):
+        design = Mock(findAttributes=Mock(return_value=[object()]))
+        with patch.multiple(helix, _fixed_spline_by_token=lambda token: None,
+                            _pending_tokens=Mock(return_value=["cycle"])):
+            with self.assertRaisesRegex(helix._ReplacementError, "did not stabilize"):
+                helix._refresh_dependencies(design, ["cycle"])
+
     def test_numeric_modes_keep_original_interpolation(self):
         marker = object()
         helix._helix_nurbs = lambda sketch, points: marker
@@ -212,9 +357,7 @@ class PointRefreshTests(unittest.TestCase):
             spline = Mock()
             spline.replaceGeometry.side_effect = [RuntimeError("VCS_SKETCH_SOLVING_FAILED"),
                                                  True, final]
-            with patch.object(helix, "_active_sketch", return_value=None), \
-                    patch.object(helix, "_solver_snapshot", return_value={}), \
-                    patch.object(helix, "_record_solve"):
+            with patch.object(helix, "_active_sketch", return_value=None):
                 if final:
                     helix._edit_helix_geometry(spline, target, lambda: extension)
                 else:
@@ -244,8 +387,7 @@ class PointRefreshTests(unittest.TestCase):
                 patch.object(fusion, "SketchFixedSpline", Mock(cast=lambda x: x), create=True), \
                 patch.multiple(helix, _active_design=lambda: self.design, _active_sketch=lambda: None,
                                _fixed_spline_by_token=lambda token: spline, _load_metadata=lambda s: data,
-                               _ui=lambda: ui, _refresh_event=object(), _refresh_pending=False,
-                               _record_solve=Mock(), _solver_snapshot=Mock(return_value={})):
+                               _ui=lambda: ui, _refresh_event=object(), _refresh_pending=False):
             helix._CommandTerminatedHandler().notify(types.SimpleNamespace(commandId="FusionComputeAllCommand"))
             app.fireCustomEvent.assert_called_once_with(helix.REFRESH_EVENT_ID)
             idle.notify(None)
