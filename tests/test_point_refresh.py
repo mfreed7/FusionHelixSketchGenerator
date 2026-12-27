@@ -149,6 +149,149 @@ class PointRefreshTests(unittest.TestCase):
         self.refresh(spline, metadata)
         self.assertAlmostEqual(spline.replacements[-1][-1].z, 9)
 
+    def test_old_point_rotation_ignores_disabled_power_fields(self):
+        for mode in ("power", "point", "end", "distance"):
+            with self.subTest(mode=mode):
+                spline = Spline(self.sketch)
+                metadata = {"angleMode": "pointRotation", "heightMode": mode,
+                            "axisToken": "axis", "startPointToken": "p",
+                            "expressions": {"rotation": "1", "axialDistance": "-4",
+                                            "heightExponent": "unused", "powerTotalRotation": "0"}}
+                self.refresh(spline, metadata)
+                curve = spline.replacements[0]
+                self.assertAlmostEqual(curve[0].z, 1)
+                self.assertAlmostEqual(curve[-1].z, -3)
+                self.refresh(spline, metadata)
+                self.assertEqual(len(spline.replacements), 1)
+
+    def test_point_origin_follows_point_across_angle_wrap(self):
+        spline = Spline(self.sketch)
+        expressions = {"rotation": str(math.pi / 2), "axialDistance": "8",
+                       "heightExponent": "2", "powerOriginAngle": "unused",
+                       "powerTotalRotation": str(math.pi)}
+        metadata = {"angleMode": "pointRotation", "heightMode": "pointPower",
+                    "axisToken": "axis", "startPointToken": "p", "expressions": expressions}
+        for offset, rise in ((0, 2), (-math.pi / 2, 6)):
+            expressions["pointOriginAngle"] = str(offset)
+            for angle in (math.pi / 2, math.pi - .001, -math.pi + .001):
+                self.point = Point(2 * math.cos(angle), 2 * math.sin(angle), 3)
+                self.refresh(spline, metadata)
+                curve = spline.replacements[-1]
+                self.assertAlmostEqual(curve[0].z, 3)
+                self.assertAlmostEqual(curve[-1].z, 3 + rise)
+                self.assertIsNone(helix._prepare_refresh(spline, metadata, self.design))
+        self.assertEqual(len(spline.replacements), 6)
+
+    def test_absolute_origin_converts_on_edit_without_rewriting_metadata(self):
+        self.point = Point(0, 2, 3)
+        metadata = {"angleMode": "pointRotation", "heightMode": "pointPower",
+                    "axisToken": "axis", "startPointToken": "p",
+                    "expressions": {"powerOriginAngle": "rampAngle"}}
+        with patch.object(helix, "_fixed_spline_by_token", return_value=Spline(self.sketch)), patch.object(
+                core, "ValueInput", types.SimpleNamespace(createByString=str), create=True):
+            converted = helix._point_origin_value(metadata, "spline")
+            self.assertEqual(converted, "(rampAngle) - (90.00000000000000000 deg)")
+            self.assertNotIn("pointOriginAngle", metadata["expressions"])
+
+    def test_absolute_point_power_anchors_section_and_refreshes_active_expressions(self):
+        self.point = Point(0, 2, 3)
+        spline = Spline(self.sketch)
+        expressions = {"rotation": str(math.pi / 2), "axialDistance": "8",
+                       "heightExponent": "2", "powerOriginAngle": "0",
+                       "powerTotalRotation": str(math.pi), "powerEndAngle": "unused"}
+        metadata = {"angleMode": "pointRotation", "heightMode": "pointPower",
+                    "axisToken": "axis", "startPointToken": "p", "expressions": expressions}
+        for index, (key, value, expected) in enumerate((
+                ("heightExponent", "2", 9),  # 3 + 8 * (1 - 0.5 ** 2)
+                ("heightExponent", "3", 10),
+                ("powerOriginAngle", str(math.pi / 2), 4),
+                ("powerTotalRotation", str(math.pi / 2), 11),
+                ("heightExponent", "2", 11),  # same endpoints, different interior
+                ("axialDistance", "-4", -1),
+                ("rotation", str(-math.pi / 4), 2)), 1):
+            expressions[key] = value
+            self.refresh(spline, metadata)
+            curve = spline.replacements[-1]
+            self.assertAlmostEqual(curve[0].x, 0)
+            self.assertAlmostEqual(curve[0].y, 2)
+            self.assertAlmostEqual(curve[0].z, 3)
+            self.assertAlmostEqual(curve[-1].z, expected)
+            self.refresh(spline, metadata)
+            self.assertEqual(len(spline.replacements), index)
+        self.point.z += 2
+        self.refresh(spline, metadata)
+        self.assertAlmostEqual(spline.replacements[-1][0].z, 5)
+        self.assertAlmostEqual(spline.replacements[-1][-1].z, 4)
+        expressions["powerTotalRotation"] = "0"
+        with self.assertRaisesRegex(ValueError, "nonzero"):
+            self.refresh(spline, metadata)
+        self.assertEqual(len(spline.replacements), 8)
+
+    def test_start_point_dropdown_and_saved_mode(self):
+        fields = {}
+        def field(key):
+            return fields.setdefault(key, types.SimpleNamespace(value=1.0, expression="1"))
+        inputs = types.SimpleNamespace(itemById=field)
+        field(helix.AXIS_ID).selectionCount = 1
+        field(helix.ANGLE_MODE_ID).selectedItem = types.SimpleNamespace(name="Start point")
+        field(helix.HEIGHT_MODE_ID).selectedItem = types.SimpleNamespace(name=helix.HEIGHT_POWER_ITEM)
+        self.point.entityToken = "p"
+        cast = types.SimpleNamespace(cast=lambda item: item)
+        with patch.multiple(core, create=True, DropDownCommandInput=cast, SelectionCommandInput=cast,
+                            ValueCommandInput=cast), patch.multiple(
+                helix, _axis_entity=lambda inputs: types.SimpleNamespace(entityToken="axis"),
+                _point_entity=lambda inputs, key: self.point):
+            for item, power in ((helix.POINT_DISTANCE_ITEM, False), (helix.POINT_POWER_ITEM, True)):
+                menu = field(helix.POINT_HEIGHT_MODE_ID)
+                menu.selectedItem = types.SimpleNamespace(name=item)
+                helix._sync_mode_visibility(inputs)
+                helix._sync_axis_dependent_inputs(inputs)
+                self.assertTrue(menu.isVisible and menu.isEnabled)
+                self.assertFalse(field(helix.HEIGHT_MODE_ID).isVisible)
+                self.assertFalse(field(helix.DIAMETER_ID).isEnabled)
+                for key in helix.POINT_POWER_IDS:
+                    self.assertEqual(field(key).isVisible and field(key).isEnabled, power)
+                data = helix._metadata_from_inputs(inputs)
+                self.assertEqual(data["heightMode"], "pointPower" if power else "distance")
+                self.assertEqual(data["angleMode"], "pointRotation")
+                self.assertEqual("pointOriginAngle" in data["expressions"], power)
+                self.assertFalse(field(helix.POWER_ORIGIN_ID).isVisible)
+                resolved = helix._resolved_values(inputs, self.sketch)
+                self.assertEqual(resolved[-1], 1.0 if power else None)
+
+    def test_two_point_focus_follows_first_missing_pick(self):
+        fields = {}
+        def field(key):
+            return fields.setdefault(key, types.SimpleNamespace(id=key, selectionCount=0, hasFocus=False))
+        inputs = types.SimpleNamespace(itemById=field)
+        field(helix.POINT_HEIGHT_MODE_ID).selectedItem = types.SimpleNamespace(name=helix.POINT_DISTANCE_ITEM)
+        mode = field(helix.ANGLE_MODE_ID)
+        mode.selectedItem = types.SimpleNamespace(name=helix.ANGLE_POINTS_ITEM)
+        field(helix.HEIGHT_MODE_ID).selectedItem = types.SimpleNamespace(name=helix.HEIGHT_DISTANCE_ITEM)
+        axis = field(helix.AXIS_ID)
+        start, end = field(helix.START_POINT_ID), field(helix.END_POINT_ID)
+        handler = helix._InputChangedHandler()
+        def changed(item):
+            start.hasFocus = end.hasFocus = False
+            handler.notify(types.SimpleNamespace(input=item, inputs=inputs))
+            return start.hasFocus, end.hasFocus
+        cast = types.SimpleNamespace(cast=lambda item: item)
+        with patch.multiple(core, create=True, DropDownCommandInput=cast, SelectionCommandInput=cast):
+            self.assertEqual(changed(mode), (False, False))
+            axis.selectionCount = 1
+            self.assertEqual(changed(axis), (True, False))
+            self.assertEqual(changed(mode), (True, False))
+            start.selectionCount = 1
+            self.assertEqual(changed(start), (False, True))
+            end.selectionCount = 1
+            self.assertEqual(changed(start), (False, False))
+            start.selectionCount = 0
+            self.assertEqual(changed(start), (True, False))
+            mode.selectedItem.name = helix.ANGLE_POINT_ROTATION_ITEM
+            changed(mode)
+            start.selectionCount, end.selectionCount = 1, 0
+            self.assertEqual(changed(start), (False, False))
+
     def test_two_point_helix_refreshes_when_end_moves(self):
         end = Point(0, 3, 5)
         helix._point_by_token = lambda token: self.point if token == "start" else end

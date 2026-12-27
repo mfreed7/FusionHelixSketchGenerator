@@ -37,7 +37,7 @@ ANGLE_MODE_ID = "angleMode"
 ANGLE_END_ITEM = "Start and end angles"
 ANGLE_ROTATION_ITEM = "Start angle and rotation"
 ANGLE_POINTS_ITEM = "Start and End Point"
-ANGLE_POINT_ROTATION_ITEM = "Start Point and Rotation"
+ANGLE_POINT_ROTATION_ITEM = "Start point"
 START_POINT_ID = "startPoint"
 END_POINT_ID = "endPoint"
 POINT_ERROR_ID = "pointError"
@@ -46,6 +46,9 @@ START_ANGLE_ID = "startAngle"
 END_ANGLE_ID = "endAngle"
 ROTATION_ID = "rotation"
 
+POINT_HEIGHT_MODE_ID = "pointHeightMode"
+POINT_DISTANCE_ITEM = "Rotation and axial distance"
+POINT_POWER_ITEM = "Rotation, axial distance and power"
 HEIGHT_MODE_ID = "heightMode"
 HEIGHT_END_ITEM = "Start and end heights"
 HEIGHT_DISTANCE_ITEM = "Offset and axial distance"
@@ -57,13 +60,18 @@ END_HEIGHT_ID = "endHeight"
 AXIAL_DISTANCE_ID = "axialDistance"
 HEIGHT_EXPONENT_ID = "heightExponent"
 POWER_ORIGIN_ID = "powerOriginAngle"
+POINT_ORIGIN_ID = "pointOriginAngle"
 POWER_ROTATION_ID = "powerTotalRotation"
 POWER_END_ID = "powerEndAngle"
 
 AXIS_ID = "axis"
 DIAMETER_ID = "diameter"
 
+POINT_POWER_IDS = (HEIGHT_EXPONENT_ID, POINT_ORIGIN_ID, POWER_ROTATION_ID)
+
 AXIS_DEPENDENT_INPUT_IDS = (
+    POINT_HEIGHT_MODE_ID,
+    POINT_ORIGIN_ID,
     ANGLE_MODE_ID,
     START_ANGLE_ID,
     END_ANGLE_ID,
@@ -162,6 +170,10 @@ def _selected_item(drop_down: adsk.core.DropDownCommandInput) -> str:
     return selected.name if selected else ""
 
 
+def _point_power_selected(inputs):
+    return _selected_item(adsk.core.DropDownCommandInput.cast(inputs.itemById(POINT_HEIGHT_MODE_ID))) == POINT_POWER_ITEM
+
+
 def _sync_mode_visibility(inputs: adsk.core.CommandInputs) -> None:
     angle_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(ANGLE_MODE_ID))
     use_end_angle = _selected_item(angle_mode) == ANGLE_END_ITEM
@@ -177,17 +189,19 @@ def _sync_mode_visibility(inputs: adsk.core.CommandInputs) -> None:
     inputs.itemById(END_ANGLE_ID).isVisible = use_end_angle
     inputs.itemById(ROTATION_ID).isVisible = not use_end_angle and not use_points
 
-    height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
+    height_mode.isVisible = not use_point_rotation
+    inputs.itemById(POINT_HEIGHT_MODE_ID).isVisible = use_point_rotation
     use_end_height = _selected_item(height_mode) == HEIGHT_END_ITEM
-    use_power = _selected_item(height_mode) == HEIGHT_POWER_ITEM
+    use_power = _point_power_selected(inputs) if use_point_rotation else _selected_item(height_mode) == HEIGHT_POWER_ITEM
     inputs.itemById(HEIGHT_POINT_ID).isVisible = use_height_point
     inputs.itemById(START_HEIGHT_ID).isVisible = not use_point_rotation and not use_height_point
     inputs.itemById(END_HEIGHT_ID).isVisible = use_end_height and not use_point_rotation
     inputs.itemById(AXIAL_DISTANCE_ID).isVisible = not use_end_height or use_point_rotation
-    inputs.itemById(HEIGHT_EXPONENT_ID).isVisible = use_power and not use_point_rotation
+    inputs.itemById(HEIGHT_EXPONENT_ID).isVisible = use_power
     inputs.itemById(POWER_ORIGIN_ID).isVisible = use_power and not use_point_rotation
-    inputs.itemById(POWER_END_ID).isVisible = use_power and use_end_angle and not use_point_rotation
-    inputs.itemById(POWER_ROTATION_ID).isVisible = use_power and not use_end_angle and not use_point_rotation
+    inputs.itemById(POINT_ORIGIN_ID).isVisible = use_power and use_point_rotation
+    inputs.itemById(POWER_END_ID).isVisible = use_power and use_end_angle
+    inputs.itemById(POWER_ROTATION_ID).isVisible = use_power and not use_end_angle
 
 
 def _sync_axis_dependent_inputs(inputs: adsk.core.CommandInputs) -> None:
@@ -199,11 +213,25 @@ def _sync_axis_dependent_inputs(inputs: adsk.core.CommandInputs) -> None:
     for input_id in AXIS_DEPENDENT_INPUT_IDS:
         inputs.itemById(input_id).isEnabled = enabled and (
             not (use_points or use_point_rotation) or input_id == ANGLE_MODE_ID
-            or (use_point_rotation and input_id in (ROTATION_ID, AXIAL_DISTANCE_ID)))
+            or (use_point_rotation and input_id in (
+                POINT_HEIGHT_MODE_ID, ROTATION_ID, AXIAL_DISTANCE_ID, *POINT_POWER_IDS)))
     inputs.itemById(START_POINT_ID).isEnabled = enabled and (use_points or use_point_rotation)
     inputs.itemById(END_POINT_ID).isEnabled = enabled and use_points
     height_mode = adsk.core.DropDownCommandInput.cast(inputs.itemById(HEIGHT_MODE_ID))
     inputs.itemById(HEIGHT_POINT_ID).isEnabled = enabled and not (use_points or use_point_rotation) and _selected_item(height_mode) == HEIGHT_POINT_ITEM
+
+    # Fusion treats isEnabled on selection inputs as focus, so choose the
+    # next pick only after all of the selection inputs have been configured.
+    if enabled and use_points:
+        _focus_next_point(inputs)
+
+
+def _focus_next_point(inputs):
+    for input_id in (START_POINT_ID, END_POINT_ID):
+        point = adsk.core.SelectionCommandInput.cast(inputs.itemById(input_id))
+        if point.isVisible and not point.selectionCount:
+            point.hasFocus = True
+            return
 
 
 def _axis_line(entity: adsk.core.Base) -> tuple[adsk.core.Point3D, adsk.core.Vector3D]:
@@ -321,8 +349,30 @@ def _point_coordinates(sketch, axis_entity, point_entity):
     return height, radius, math.atan2(y, x)
 
 
-def _point_rotation_values(sketch, axis, start, rotation, distance):
+def _point_rotation_values(sketch, axis, start, rotation, distance, power=None, *, relative_origin=True):
     height, radius, angle = _point_coordinates(sketch, axis, start)
+    if power is not None:
+        exponent, origin, span = power
+        # The shared sampler uses sketch angles. Convert only the point-mode offset.
+        if relative_origin:
+            origin += angle
+        if not math.isfinite(exponent) or exponent <= 0:
+            raise ValueError("Height exponent must be greater than zero.")
+        if not math.isfinite(origin) or not math.isfinite(span) or abs(span) <= GEOMETRY_TOLERANCE:
+            raise ValueError("Quadratic total rotation must be nonzero.")
+        if abs(rotation) <= GEOMETRY_TOLERANCE:
+            raise ValueError("Total rotation must be nonzero for a power curve.")
+        progress = (angle - origin) / span
+        if min(progress, (angle + rotation - origin) / span) < 0 and not exponent.is_integer():
+            raise ValueError("Angles before the quadratic origin require an integer exponent.")
+        # Translate the full ramp so its value at the start angle lands on the point.
+        start_factor = progress ** exponent
+        base = height - distance * start_factor
+        top = base + distance
+        actual_start = base + (top - base) * start_factor
+        if not math.isfinite(actual_start) or abs(actual_start - height) > GEOMETRY_TOLERANCE:
+            raise ValueError("The quadratic offset is too large to preserve the start point.")
+        return angle, angle + rotation, base, top, 2 * radius, exponent, origin, span
     return angle, angle + rotation, height, height + distance, 2 * radius, 1.0, None, None
 
 
@@ -438,7 +488,9 @@ def _resolved_values(inputs: adsk.core.CommandInputs, sketch=None) -> tuple[floa
         axis = _axis_entity(inputs)
         start = _point_entity(inputs, START_POINT_ID)
         if _selected_item(angle_mode) == ANGLE_POINT_ROTATION_ITEM:
-            return _point_rotation_values(sketch, axis, start, _value(inputs, ROTATION_ID), _value(inputs, AXIAL_DISTANCE_ID))
+            power = tuple(_value(inputs, i) for i in POINT_POWER_IDS) if _point_power_selected(inputs) else None
+            return _point_rotation_values(sketch, axis, start, _value(inputs, ROTATION_ID),
+                                          _value(inputs, AXIAL_DISTANCE_ID), power)
         return _point_values(sketch, axis, start, _point_entity(inputs, END_POINT_ID))
     start_angle = _value(inputs, START_ANGLE_ID)
     if _selected_item(angle_mode) == ANGLE_END_ITEM:
@@ -510,6 +562,12 @@ def _metadata_from_inputs(inputs: adsk.core.CommandInputs) -> dict[str, object]:
         "expressions": {input_id: _expression(inputs, input_id) for input_id in value_ids},
         "values": {input_id: _value(inputs, input_id) for input_id in value_ids},
     }
+    if data["angleMode"] == "pointRotation":
+        # Older files can carry any inactive heightMode, including "power".
+        data["heightMode"] = "pointPower" if _point_power_selected(inputs) else "distance"
+        if data["heightMode"] == "pointPower":
+            data["expressions"][POINT_ORIGIN_ID] = _expression(inputs, POINT_ORIGIN_ID)
+            data["values"][POINT_ORIGIN_ID] = _value(inputs, POINT_ORIGIN_ID)
     if data["angleMode"] in ("points", "pointRotation"):
         start = _point_entity(inputs, START_POINT_ID)
         start_token = getattr(start, "entityToken", "")
@@ -727,7 +785,7 @@ def _create_or_update_helix(
 
         design = _active_design()
         updates = [_Update(existing, nurbs, metadata,
-                           axial_retry if metadata["angleMode"] == "pointRotation" else None)]
+                           axial_retry if metadata["angleMode"] == "pointRotation" and power_origin is None else None)]
         for peer in sketch.sketchCurves.sketchFixedSplines:
             if peer == existing:
                 continue
@@ -857,22 +915,33 @@ def _prepare_refresh(spline, metadata, design, pending_edits=None):
         expressions = metadata.get("expressions", {})
         old_values = metadata.get("values", {})
         values = dict(old_values) if isinstance(old_values, dict) else {}
+        point_power = point_rotation and metadata.get("heightMode") == "pointPower"
+        # Earlier pointPower curves stored an absolute sketch angle.
+        origin_id = POWER_ORIGIN_ID
+        active_units = {}
         if point_rotation:
             if not isinstance(expressions, dict):
                 return
-            for input_id, unit in ((ROTATION_ID, "deg"), (AXIAL_DISTANCE_ID, design.unitsManager.defaultLengthUnits)):
+            active_units = {ROTATION_ID: "deg", AXIAL_DISTANCE_ID: design.unitsManager.defaultLengthUnits}
+            if point_power:
+                if POINT_ORIGIN_ID in expressions or POINT_ORIGIN_ID in values:
+                    origin_id = POINT_ORIGIN_ID
+                active_units.update({HEIGHT_EXPONENT_ID: "", origin_id: "deg", POWER_ROTATION_ID: "deg"})
+            for input_id, unit in active_units.items():
                 values[input_id] = _evaluate(design.unitsManager, expressions, input_id, unit)
-        unchanged = signature == metadata.get("pointSignature") and (not point_rotation or all(
+        unchanged = signature == metadata.get("pointSignature") and all(
             isinstance(old_values.get(i), (int, float)) and math.isclose(values[i], old_values[i], rel_tol=1e-10, abs_tol=1e-10)
-            for i in (ROTATION_ID, AXIAL_DISTANCE_ID)
-        ))
-        resolved = (_point_rotation_values(spline.parentSketch, axis, start, values[ROTATION_ID], values[AXIAL_DISTANCE_ID])
+            for i in active_units
+        )
+        power = (values[HEIGHT_EXPONENT_ID], values[origin_id], values[POWER_ROTATION_ID]) if point_power else None
+        resolved = (_point_rotation_values(spline.parentSketch, axis, start, values[ROTATION_ID],
+                                           values[AXIAL_DISTANCE_ID], power, relative_origin=origin_id == POINT_ORIGIN_ID)
                     if point_rotation else _point_values(spline.parentSketch, axis, start, end))
         if abs(resolved[1] - resolved[0]) <= GEOMETRY_TOLERANCE and abs(resolved[3] - resolved[2]) <= GEOMETRY_TOLERANCE:
             raise ValueError("The helix start and end cannot be the same point.")
         origin, direction = _axis_line(axis)
         points = _helix_points(spline.parentSketch, origin, direction, resolved[4] / 2,
-                               resolved[0], resolved[1], resolved[2], resolved[3],
+                               *resolved[:4], *resolved[5:],
                                end_radius=None if point_rotation else _point_radius(axis, end))
         if unchanged and _matches_endpoints(spline, points.item(0), points.item(points.count - 1)):
             return
@@ -883,6 +952,9 @@ def _prepare_refresh(spline, metadata, design, pending_edits=None):
         metadata["pointSignature"] = signature
         if point_rotation:
             metadata["values"] = values
+            if point_power:
+                # The linear extension retry would temporarily flatten the power curve.
+                return _Update(spline, target, metadata)
             def axial_retry():
                 return _axial_extension(spline.parentSketch, origin, direction, *resolved[:5])
             return _Update(spline, target, metadata, axial_retry)
@@ -1052,6 +1124,22 @@ def _power_rotation_value(metadata: dict[str, object] | None) -> adsk.core.Value
     )
 
 
+def _point_origin_value(metadata, edit_token):
+    if (not metadata or metadata.get("heightMode") != "pointPower"
+            or POINT_ORIGIN_ID in metadata.get("expressions", {}) or POINT_ORIGIN_ID in metadata.get("values", {})):
+        return _initial_value(metadata, POINT_ORIGIN_ID, "deg", "0 deg")
+
+    # Convert an absolute origin only in the edit dialog. Keep parameter references.
+    spline = _fixed_spline_by_token(edit_token)
+    axis = _axis_by_token(metadata.get("axisToken", ""))
+    start = _point_by_token(metadata.get("startPointToken", ""))
+    if not spline or not axis or not start:
+        raise _InvalidExpression("Restore the original axis and start point to convert the quadratic origin.")
+    angle = _point_coordinates(spline.parentSketch, axis, start)[2]
+    expression = metadata["expressions"][POWER_ORIGIN_ID]
+    return adsk.core.ValueInput.createByString(f"({expression}) - ({math.degrees(angle):.17f} deg)")
+
+
 def _configure_command(
     command: adsk.core.Command,
     metadata: dict[str, object] | None = None,
@@ -1139,6 +1227,16 @@ def _configure_command(
     height_mode.listItems.add(HEIGHT_POWER_ITEM, bool(metadata and metadata.get("heightMode") == "power"))
     height_mode.listItems.add(HEIGHT_POINT_ITEM, height_point_mode)
 
+    point_power = bool(metadata and metadata.get("heightMode") == "pointPower")
+    point_height_mode = inputs.addDropDownCommandInput(
+        POINT_HEIGHT_MODE_ID, "Axial definition", adsk.core.DropDownStyles.TextListDropDownStyle)
+    point_height_mode.listItems.add(POINT_DISTANCE_ITEM, not point_power)
+    point_height_mode.listItems.add(POINT_POWER_ITEM, point_power)
+    point_height_mode.tooltip = (
+        "Power anchors the curve at the selected point. Total axial distance applies "
+        "to the full quadratic rotation. Use a height exponent of 2 for a quadratic."
+    )
+
     height_point = inputs.addSelectionInput(HEIGHT_POINT_ID, "Axial start point", "Select a point for the starting height")
     for selection_filter in ("SketchPoints", "Vertices", "ConstructionPoints"):
         height_point.addSelectionFilter(selection_filter)
@@ -1175,6 +1273,16 @@ def _configure_command(
         "Quadratic origin angle",
         "deg",
         _power_angle_value(metadata, False),
+    )
+    point_origin = inputs.addValueInput(
+        POINT_ORIGIN_ID,
+        "Quadratic origin angle",
+        "deg",
+        _point_origin_value(metadata, edit_token),
+    )
+    point_origin.tooltip = (
+        "Measured from the selected start point. Zero starts the ramp at the point. "
+        "For positive rotation, -90 deg starts the ramp 90 degrees before the point."
     )
     inputs.addValueInput(
         POWER_END_ID,
@@ -1303,11 +1411,16 @@ class _ActivateAxisHandler(adsk.core.CommandEventHandler):
 
 class _InputChangedHandler(adsk.core.InputChangedEventHandler):
     def notify(self, args: adsk.core.InputChangedEventArgs) -> None:
-        if args.input.id in (ANGLE_MODE_ID, HEIGHT_MODE_ID):
+        if args.input.id in (ANGLE_MODE_ID, HEIGHT_MODE_ID, POINT_HEIGHT_MODE_ID):
             _sync_mode_visibility(args.inputs)
             _sync_axis_dependent_inputs(args.inputs)
         elif args.input.id == AXIS_ID:
             _sync_axis_dependent_inputs(args.inputs)
+        elif args.input.id == START_POINT_ID:
+            mode = adsk.core.DropDownCommandInput.cast(args.inputs.itemById(ANGLE_MODE_ID))
+            axis = adsk.core.SelectionCommandInput.cast(args.inputs.itemById(AXIS_ID))
+            if _selected_item(mode) == ANGLE_POINTS_ITEM and axis.selectionCount == 1:
+                _focus_next_point(args.inputs)
 
 
 class _ValidateInputsHandler(adsk.core.ValidateInputsEventHandler):
@@ -1817,7 +1930,7 @@ def run(context: object) -> None:
         refresh_handler = _CommandTerminatedHandler()
         ui.commandTerminated.add(refresh_handler)
         _handlers.append(refresh_handler)
-        _refresh_log("loaded", version="2.0.11")
+        _refresh_log("loaded", version="2.0.12")
         _queue_refresh()
 
     except Exception:
